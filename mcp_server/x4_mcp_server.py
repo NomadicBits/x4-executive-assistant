@@ -86,6 +86,8 @@ BACKUP_DIR = Path(
 AGENT_MOD_ID = os.environ.get("X4_AGENT_MOD_ID", "agent_bridge")
 X4_SOCKET_HOST = os.environ.get("X4_SOCKET_HOST", "127.0.0.1")
 X4_SOCKET_PORT = int(os.environ.get("X4_SOCKET_PORT", "9000"))
+X4_MCP_HOST = os.environ.get("X4_MCP_HOST", "127.0.0.1")
+X4_MCP_PORT = int(os.environ.get("X4_MCP_PORT", "8765"))
 
 MAX_UNCONFIRMED_SHIPS = 5
 MAX_UNCONFIRMED_CREDITS = 1_000_000
@@ -877,4 +879,4 @@ def request_reload(kind: Literal["ui_lua", "md_scripts"]) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="127.0.0.1", port=8765)
+    mcp.run(transport="http", host=X4_MCP_HOST, port=X4_MCP_PORT)
