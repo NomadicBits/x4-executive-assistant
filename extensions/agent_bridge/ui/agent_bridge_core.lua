@@ -8,7 +8,7 @@ local C = ffi.C
 local JSON = _G.AgentBridgeJSON
 local Sock = _G.AgentBridgeSocket
 
-local BRIDGE_VERSION = "2.0.2-live"
+local BRIDGE_VERSION = "2.0.4-live"
 local pending_reload = false
 local reload_delay_frames = 0
 local last_cue_result = nil
@@ -22,9 +22,9 @@ local x4_cdefs = {
     [[UniverseID GetContextByClass(UniverseID componentid, const char* classname, bool includeself);]],
     [[bool IsGamePaused(void);]],
     [[bool IsPlayerInCombat(void);]],
-    [[bool StartAutoPilot(UniverseID targetid);]],
-    [[void StopAutoPilot(void);]],
-    [[bool IsAutoPilotActive(void);]],
+    [[void SetGuidance(UniverseID componentid, UIPosRot offset);]],
+    [[void EndGuidance(void);]],
+    [[bool ToggleAutoPilot(bool checkonly);]],
     [[uint32_t GetNumAllFactionShips(const char* factionid);]],
     [[uint32_t GetAllFactionShips(UniverseID* result, uint32_t resultlen, const char* factionid);]],
     [[uint32_t GetNumAllFactionStations(const char* factionid);]],
@@ -58,9 +58,9 @@ local function id_to_str(uid)
         return nil
     end
     local s = tostring(uid)
-    -- Strip LuaJIT cdata ULL suffix (e.g. "12345ULL" -> "12345")
-    s = s:gsub("ULL$", ""):gsub("LL$", "")
-    if s == "0" then
+    -- Strip X4 LuaID "ID: " prefix and LuaJIT cdata ULL/LL suffix
+    s = s:gsub("^ID:%s*", ""):gsub("ULL$", ""):gsub("LL$", "")
+    if s == "0" or s == "" then
         return nil
     end
     return s
@@ -92,7 +92,10 @@ local function str_to_id(s)
     if s == nil then
         return nil
     end
-    local cleaned = tostring(s):gsub("ULL$", ""):gsub("LL$", "")
+    local cleaned = tostring(s):gsub("^ID:%s*", ""):gsub("ULL$", ""):gsub("LL$", "")
+    if not cleaned:match("^%d+$") then
+        return nil
+    end
     if type(ConvertStringTo64Bit) == "function" then
         local ok_c, cid = pcall(ConvertStringTo64Bit, cleaned)
         if ok_c and cid ~= nil and cid ~= 0 then
@@ -180,6 +183,89 @@ local function get_sector_of(uid)
     return nil, nil
 end
 
+local function is_autopilot_active()
+    if type(GetAutoPilotTarget) == "function" then
+        local ok, tgt = pcall(GetAutoPilotTarget)
+        if ok and tgt ~= nil then
+            return true, tgt
+        end
+    end
+    return false, nil
+end
+
+local function list_sector_gates(sec_uid)
+    local gates = {}
+    local sec_lid = uid_to_lua_id(sec_uid)
+    if not sec_lid or type(GetGates) ~= "function" then
+        return gates
+    end
+    local ok_g, g_list = pcall(GetGates, sec_lid)
+    if not ok_g or type(g_list) ~= "table" then
+        return gates
+    end
+    for i = 1, math.min(#g_list, 20) do
+        local g_lid = g_list[i]
+        local ok_d, gname, gdest = safe_call(GetComponentData, g_lid, "name", "destination")
+        if ok_d then
+            local dest_uid = str_to_id(gdest)
+            local dest_sec_uid, dest_sec_name = get_sector_of(dest_uid)
+            gates[#gates + 1] = {
+                gate_id = id_to_str(g_lid),
+                name = clean_text(gname),
+                destination_gate_id = id_to_str(gdest),
+                destination_sector_id = id_to_str(dest_sec_uid),
+                destination_sector = dest_sec_name,
+            }
+        end
+    end
+    return gates
+end
+
+local function find_sector_by_name(query)
+    if type(query) ~= "string" or query == "" then
+        return nil, nil
+    end
+    local needle = string.lower(query)
+    -- 1. Check direct neighbor sectors via current sector gates first
+    local ship_uid = get_player_ship_id()
+    local cur_sec_uid = select(1, get_sector_of(ship_uid))
+    if cur_sec_uid then
+        local gates = list_sector_gates(cur_sec_uid)
+        for _, g in ipairs(gates) do
+            if g.destination_sector and string.find(string.lower(g.destination_sector), needle, 1, true) then
+                -- Return the destination sector (or gate) UniverseID
+                local sec_u = str_to_id(g.destination_sector_id) or str_to_id(g.gate_id)
+                if sec_u then
+                    return sec_u, g.destination_sector
+                end
+            end
+        end
+    end
+    -- 2. Search all known clusters/sectors in the galaxy
+    if type(GetClusters) == "function" and type(GetSectors) == "function" then
+        local ok_c, clusters = pcall(GetClusters, true)
+        if ok_c and type(clusters) == "table" then
+            for _, cl in ipairs(clusters) do
+                local ok_s, sectors = pcall(GetSectors, cl)
+                if ok_s and type(sectors) == "table" then
+                    for _, sec_lid in ipairs(sectors) do
+                        local ok_n, sname = safe_call(GetComponentData, sec_lid, "name")
+                        if ok_n and type(sname) == "string" then
+                            local clean_name = clean_text(sname)
+                            if string.find(string.lower(clean_name), needle, 1, true) then
+                                local sec_u = str_to_id(sec_lid)
+                                if sec_u then
+                                    return sec_u, clean_name
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil, nil
+end
 local function get_player_ships_raw()
     local ok_n, count = pcall(function() return tonumber(C.GetNumAllFactionShips("player")) end)
     if not ok_n or not count or count <= 0 then
@@ -313,10 +399,13 @@ function handlers.snapshot(params)
         paused = pval == true
     end
 
-    local autopilot = false
-    local ok_a, aval = pcall(function() return C.IsAutoPilotActive() end)
-    if ok_a then
-        autopilot = aval == true
+    local autopilot, ap_target = is_autopilot_active()
+    local ap_target_name = nil
+    if ap_target ~= nil then
+        local ok_tn, tn = safe_call(GetComponentData, ap_target, "name")
+        if ok_tn and type(tn) == "string" then
+            ap_target_name = clean_text(tn)
+        end
     end
 
     local snap = {
@@ -325,6 +414,7 @@ function handlers.snapshot(params)
         paused = paused,
         in_combat = in_combat,
         autopilot = autopilot,
+        autopilot_target = ap_target_name,
         credits = get_player_credits(),
         sector_id = id_to_str(sec_uid),
         sector = sec_name,
@@ -415,21 +505,7 @@ function handlers.sector_info(params)
             end
         end
     end
-    if sec_lid and type(GetGates) == "function" then
-        local ok_g, g_list = pcall(GetGates, sec_lid)
-        if ok_g and type(g_list) == "table" then
-            for i = 1, math.min(#g_list, 20) do
-                local ok_d, gname, gdest = safe_call(GetComponentData, g_list[i], "name", "destination")
-                if ok_d then
-                    gates[#gates + 1] = {
-                        gate_id = tostring(g_list[i]),
-                        name = clean_text(gname),
-                        destination = gdest and tostring(gdest) or nil,
-                    }
-                end
-            end
-        end
-    end
+    local gates = list_sector_gates(sec_uid)
 
     return true, {
         requested_sector = params.sector,
@@ -537,21 +613,89 @@ end
 
 function handlers.autopilot(params)
     params = type(params) == "table" and params or {}
-    local dest = params.destination
-    if not dest or tostring(dest) == "" then
-        pcall(function() C.StopAutoPilot() end)
-        return true, { autopilot = false }
-    end
-    local uid = str_to_id(dest)
-    if uid then
-        local ok, started = pcall(function() return C.StartAutoPilot(uid) end)
-        if ok then
-            return true, { autopilot = started == true, destination = id_to_str(uid) }
+    local raw_dest = tostring(params.destination or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local low = string.lower(raw_dest)
+
+    -- Disengage autopilot
+    if raw_dest == "" or low == "stop" or low == "off" or low == "cancel" or low == "disable" then
+        local active = is_autopilot_active()
+        if active then
+            pcall(function() C.ToggleAutoPilot(false) end)
         end
+        pcall(function() C.EndGuidance() end)
+        return true, { autopilot = false, message = "Autopilot disengaged." }
     end
-    -- Fallback to MD destination resolver (by sector/station name)
-    safe_call(AddUITriggeredEvent, "AgentBridge", "autopilot", tostring(dest))
-    return true, { autopilot_dispatched = true, destination = tostring(dest) }
+
+    -- Resolve target UniverseID: (1) numeric ID, (2) "next sector"/gate, (3) sector name lookup
+    local target_uid = str_to_id(raw_dest)
+    local target_label = raw_dest
+    local dest_sector_name = nil
+
+    if not target_uid then
+        local ship_uid = get_player_ship_id()
+        local cur_sec_uid = select(1, get_sector_of(ship_uid))
+        local gates = cur_sec_uid and list_sector_gates(cur_sec_uid) or {}
+
+        if low:find("next", 1, true) or low:find("gate", 1, true) or low:find("neighbor", 1, true) or low:find("center", 1, true) then
+            for _, g in ipairs(gates) do
+                -- Prefer physical gate_id when destination sector is unexplored ("Unknown Sector")
+                local is_unknown = (not g.destination_sector) or (g.destination_sector == "Unknown Sector")
+                local cand = (not is_unknown and str_to_id(g.destination_sector_id)) or str_to_id(g.gate_id)
+                if cand then
+                    target_uid = cand
+                    dest_sector_name = g.destination_sector or "adjacent sector"
+                    target_label = (not is_unknown and g.destination_sector) or ("Jump Gate " .. tostring(g.gate_id))
+                    break
+                end
+            end
+        else
+            local found_uid, found_name = find_sector_by_name(raw_dest)
+            if found_uid then
+                target_uid = found_uid
+                dest_sector_name = found_name
+                target_label = found_name or raw_dest
+            end
+        end
+    else
+        local nm = get_comp(target_uid, "name")
+        if type(nm) == "string" and nm ~= "" then
+            target_label = clean_text(nm)
+        end
+        local _, sname = get_sector_of(target_uid)
+        dest_sector_name = sname
+    end
+
+    if not target_uid then
+        return false, "Could not resolve autopilot destination '" .. raw_dest .. "'. Call get_sector_info first to see connected gates and sectors."
+    end
+
+    -- Set navigation guidance target, then engage autopilot via X4's ToggleAutoPilot(false)
+    local ok_g, err_g = pcall(function()
+        local offset = ffi.new("UIPosRot")
+        C.SetGuidance(target_uid, offset)
+    end)
+    if not ok_g then
+        return false, "SetGuidance failed: " .. tostring(err_g)
+    end
+
+    local was_active = is_autopilot_active()
+    if was_active then
+        -- Reset autopilot onto the newly updated guidance target
+        pcall(function() C.ToggleAutoPilot(false) end)
+    end
+    local ok_t, err_t = pcall(function() return C.ToggleAutoPilot(false) end)
+    if not ok_t then
+        return false, "ToggleAutoPilot failed: " .. tostring(err_t)
+    end
+
+    local now_active = is_autopilot_active()
+    return true, {
+        autopilot = now_active,
+        guidance_set = true,
+        target_id = id_to_str(target_uid),
+        target_name = target_label,
+        destination_sector = dest_sector_name or target_label,
+    }
 end
 
 function handlers.notify(params)
