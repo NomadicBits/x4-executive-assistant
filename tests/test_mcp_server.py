@@ -235,6 +235,16 @@ class TestX4MCPServer(unittest.TestCase):
         )
         self.assertTrue(allowed["ok"])
 
+    def test_missions_and_mission_autopilot_forwarding(self) -> None:
+        missions_res = json.loads(srv.get_missions())
+        self.assertTrue(missions_res["ok"])
+        self.assertEqual(missions_res["data"]["echo_op"], "missions")
+
+        ap_res = json.loads(srv.set_player_autopilot("mission"))
+        self.assertTrue(ap_res["ok"])
+        self.assertEqual(ap_res["data"]["echo_op"], "autopilot")
+        self.assertEqual(ap_res["data"]["params"]["destination"], "mission")
+
     def test_mod_file_lock_backup_and_xml_validation(self) -> None:
         # External extension blocked by default
         ext_blocked = json.loads(

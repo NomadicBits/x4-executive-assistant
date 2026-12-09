@@ -68,6 +68,7 @@ ALERT_COOLDOWN_SEC = float(os.environ.get("X4_ALERT_COOLDOWN", "15.0"))
 
 SAMPLE_RATE = 16000
 MAX_SECONDS = 30
+PTT_TAIL_SEC = float(os.environ.get("X4_PTT_TAIL_SEC", "0.22"))
 
 stop_event = threading.Event()
 
@@ -172,12 +173,13 @@ def run_voice_daemon(router: HybridRouter) -> None:
     chunks: list[np.ndarray] = []
     stream_holder: list[Optional[sd.InputStream]] = [None]
     active_forced: list[Optional[Literal["legion", "agy"]]] = [None]
+    active_dev_fd: list[Optional[int]] = [None]
 
     def _mic_cb(indata, frames, t, status):
         if recording.is_set():
             chunks.append(indata.copy())
 
-    def start_rec(forced: Optional[Literal["legion", "agy"]]) -> None:
+    def start_rec(forced: Optional[Literal["legion", "agy"]], dev_fd: int) -> None:
         if recording.is_set():
             return
         # Barge-in: silence active TTS playback immediately
@@ -185,6 +187,7 @@ def run_voice_daemon(router: HybridRouter) -> None:
         tts.stop_playback()
         chunks.clear()
         active_forced[0] = forced
+        active_dev_fd[0] = dev_fd
         recording.set()
         st = sd.InputStream(
             samplerate=SAMPLE_RATE,
@@ -197,10 +200,16 @@ def run_voice_daemon(router: HybridRouter) -> None:
         tag = forced or router.mode
         print(f"[ptt:{tag}] listening...", flush=True)
 
-    def stop_rec() -> tuple[Optional[np.ndarray], Optional[Literal["legion", "agy"]]]:
+    def stop_rec(dev_fd: int) -> tuple[Optional[np.ndarray], Optional[Literal["legion", "agy"]]]:
         if not recording.is_set():
             return None, None
+        if active_dev_fd[0] is not None and dev_fd != active_dev_fd[0]:
+            return None, None
+        # Brief tail buffer so releasing PTT slightly early never clips the last syllable
+        if PTT_TAIL_SEC > 0:
+            time.sleep(PTT_TAIL_SEC)
         recording.clear()
+        active_dev_fd[0] = None
         tts.muted_event.clear()
         if stream_holder[0] is not None:
             stream_holder[0].stop()
@@ -250,10 +259,11 @@ def run_voice_daemon(router: HybridRouter) -> None:
                     if event.type != evdev.ecodes.EV_KEY or event.code not in watched_codes:
                         continue
                     forced: Optional[Literal["legion", "agy"]] = "agy" if event.code == agy_code else None
+                    dev_fd = key.fileobj.fd
                     if event.value == 1:
-                        start_rec(forced)
+                        start_rec(forced, dev_fd)
                     elif event.value == 0:
-                        audio, f_backend = stop_rec()
+                        audio, f_backend = stop_rec(dev_fd)
                         if audio is not None:
                             threading.Thread(
                                 target=handle_turn, args=(audio, f_backend), daemon=True

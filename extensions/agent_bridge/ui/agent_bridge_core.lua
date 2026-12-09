@@ -564,23 +564,84 @@ function handlers.missions(_params)
     if not ok then
         return false, "GetNumMissions unavailable: " .. tostring(num)
     end
+
+    local active_mission_id = nil
+    if type(GetActiveMissionID) == "function" then
+        local ok_am, am_id = pcall(GetActiveMissionID)
+        if ok_am and am_id ~= nil then
+            active_mission_id = id_to_str(am_id)
+        end
+    end
+
     local list = {}
+    local active_mission = nil
     local count = tonumber(num) or 0
     for i = 1, math.min(count, 50) do
-        local ok_m, mid, name, desc, diff, mtype, faction, reward = safe_call(GetMissionDetails, i)
+        local ok_m, mid, name, desc, diff, mtype, faction, reward, rewardtext, objective, objectivetext, timeout, active =
+            safe_call(GetMissionDetails, i)
         if ok_m then
-            list[#list + 1] = {
-                id = id_to_str(mid),
-                name = name,
-                description = desc,
+            local mid_str = id_to_str(mid)
+            local is_active = (active == true) or (active_mission_id ~= nil and active_mission_id == mid_str)
+
+            local obj_step_text = nil
+            local obj_target_id = nil
+            local obj_target_name = nil
+            local obj_target_sector = nil
+            if mid ~= nil and type(GetMissionObjectiveStep3) == "function" then
+                local ok_o, o1, o2, o3, o4 = safe_call(GetMissionObjectiveStep3, mid)
+                if ok_o then
+                    if type(o1) == "string" and o1 ~= "" then
+                        obj_step_text = clean_text(o1)
+                    elseif type(o2) == "string" and o2 ~= "" then
+                        obj_step_text = clean_text(o2)
+                    end
+                    for _, cand in ipairs({ o2, o3, o4 }) do
+                        if cand ~= nil and type(cand) ~= "string" and type(cand) ~= "boolean" then
+                            local t_uid = str_to_id(cand)
+                            if t_uid then
+                                obj_target_id = id_to_str(t_uid)
+                                local tn = get_comp(t_uid, "name") or c_str(C.GetComponentName, t_uid)
+                                if type(tn) == "string" and tn ~= "" then
+                                    obj_target_name = clean_text(tn)
+                                end
+                                local _, tsec = get_sector_of(t_uid)
+                                obj_target_sector = tsec
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+
+            local entry = {
+                id = mid_str,
+                name = clean_text(name),
+                description = clean_text(desc),
                 difficulty = diff,
                 type = mtype,
                 faction = faction,
                 reward = reward,
+                reward_text = type(rewardtext) == "string" and clean_text(rewardtext) or nil,
+                objective = type(objective) == "string" and clean_text(objective) or objective,
+                objective_text = (type(objectivetext) == "string" and objectivetext ~= "" and clean_text(objectivetext)) or obj_step_text,
+                timeout = type(timeout) == "number" and timeout or nil,
+                active = is_active,
+                target_id = obj_target_id,
+                target_name = obj_target_name,
+                target_sector = obj_target_sector,
             }
+            list[#list + 1] = entry
+            if is_active and active_mission == nil then
+                active_mission = entry
+            end
         end
     end
-    return true, { count = #list, missions = list }
+    return true, {
+        count = #list,
+        active_mission_id = active_mission_id or (active_mission and active_mission.id) or nil,
+        active_mission = active_mission,
+        missions = list,
+    }
 end
 
 function handlers.order(params)
@@ -624,6 +685,49 @@ function handlers.autopilot(params)
         end
         pcall(function() C.EndGuidance() end)
         return true, { autopilot = false, message = "Autopilot disengaged." }
+    end
+
+    -- Engage autopilot directly on the existing active mission/guidance target
+    -- without calling C.SetGuidance to overwrite mission guidance.
+    if low == "mission" or low == "objective" or low == "quest" or low == "guidance"
+        or low:find("mission", 1, true) or low:find("objective", 1, true) or low:find("quest", 1, true)
+    then
+        local was_active = is_autopilot_active()
+        if was_active then
+            -- Reset autopilot onto the active mission guidance
+            pcall(function() C.ToggleAutoPilot(false) end)
+        end
+        local ok_t, err_t = pcall(function() return C.ToggleAutoPilot(false) end)
+        if not ok_t then
+            return false, "ToggleAutoPilot failed: " .. tostring(err_t)
+        end
+
+        local now_active, ap_target = is_autopilot_active()
+        local ap_target_name = nil
+        local ap_target_sector = nil
+        if ap_target ~= nil then
+            local ok_tn, tn = safe_call(GetComponentData, ap_target, "name")
+            if ok_tn and type(tn) == "string" and tn ~= "" then
+                ap_target_name = clean_text(tn)
+            end
+            local ap_uid = str_to_id(ap_target)
+            if ap_uid then
+                local _, sname = get_sector_of(ap_uid)
+                ap_target_sector = sname
+            end
+        end
+
+        return true, {
+            autopilot = now_active,
+            mode = "mission_guidance",
+            guidance_preserved = true,
+            target_id = id_to_str(ap_target),
+            target_name = ap_target_name or "active mission objective",
+            destination_sector = ap_target_sector,
+            message = now_active
+                and ("Autopilot engaged toward active mission objective" .. (ap_target_name and (" (" .. ap_target_name .. ")") or "") .. ".")
+                or "ToggleAutoPilot called for active mission guidance, but autopilot did not engage (ensure an active mission with guidance is set).",
+        }
     end
 
     -- Resolve target UniverseID: (1) numeric ID, (2) "next sector"/gate, (3) sector name lookup

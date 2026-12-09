@@ -467,7 +467,9 @@ def read_logbook(
 
 @mcp.tool()
 def get_missions() -> str:
-    """Active and offered missions with ids, briefs, rewards, and timers."""
+    """Active and accepted missions with ids, briefs, active flag, objective
+    details/targets (when available), rewards, and timers. To fly directly to
+    the active mission objective, call set_player_autopilot(destination='mission')."""
     return _forward(bridge.request("missions", {}))
 
 
@@ -674,9 +676,12 @@ def set_player_autopilot(
     destination: str,
     confirm_token: Optional[str] = None,
 ) -> str:
-    """Engage the player ship's autopilot toward a sector, station_id, or gate.
-    Automatically checks live combat state and requires confirm_token if the
-    player is currently in combat."""
+    """Engage the player ship's autopilot toward a sector, station_id, gate,
+    or the active mission objective. Pass 'mission', 'objective', 'quest', or
+    'guidance' to engage autopilot directly on the active mission's guidance
+    without overwriting it. Pass 'stop' or 'off' to disengage. Automatically
+    checks live combat state and requires confirm_token if the player is
+    currently in combat."""
     snap = bridge.request("snapshot", {"detail": "minimal"}, timeout=3.0)
     in_combat = False
     if snap.get("ok") and isinstance(snap.get("data"), dict):
