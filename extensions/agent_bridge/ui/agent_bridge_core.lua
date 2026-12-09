@@ -8,7 +8,7 @@ local C = ffi.C
 local JSON = _G.AgentBridgeJSON
 local Sock = _G.AgentBridgeSocket
 
-local BRIDGE_VERSION = "2.0.0-phase1"
+local BRIDGE_VERSION = "2.0.1-live"
 local pending_reload = false
 local reload_delay_frames = 0
 local last_cue_result = nil
@@ -30,6 +30,10 @@ local x4_cdefs = {
     [[uint32_t GetNumAllFactionStations(const char* factionid);]],
     [[uint32_t GetAllFactionStations(UniverseID* result, uint32_t resultlen, const char* factionid);]],
     [[bool RemoveAllOrders(UniverseID controllableid);]],
+    [[const char* GetComponentName(UniverseID componentid);]],
+    [[const char* GetObjectIDCode(UniverseID objectid);]],
+    [[const char* GetComponentClass(UniverseID componentid);]],
+    [[uint32_t GetNumAllSectors(void);]],
 }
 
 for _, def in ipairs(x4_cdefs) do
@@ -62,11 +66,39 @@ local function id_to_str(uid)
     return s
 end
 
+local function clean_text(s)
+    if type(s) ~= "string" then
+        return s
+    end
+    -- Strip X4 color escape sequences (\027#RRGGBBAA# and \027X)
+    return (s:gsub("\027#%x+#", ""):gsub("\027X", ""))
+end
+
+local function uid_to_lua_id(uid)
+    local s = id_to_str(uid)
+    if not s then
+        return nil
+    end
+    if type(ConvertStringToLuaID) == "function" then
+        local ok, lid = pcall(ConvertStringToLuaID, s)
+        if ok and lid ~= nil then
+            return lid
+        end
+    end
+    return tonumber(s)
+end
+
 local function str_to_id(s)
     if s == nil then
         return nil
     end
     local cleaned = tostring(s):gsub("ULL$", ""):gsub("LL$", "")
+    if type(ConvertStringTo64Bit) == "function" then
+        local ok_c, cid = pcall(ConvertStringTo64Bit, cleaned)
+        if ok_c and cid ~= nil and cid ~= 0 then
+            return cid
+        end
+    end
     local ok, val = pcall(function()
         return ffi.cast("UniverseID", tonumber(cleaned) or 0)
     end)
@@ -77,14 +109,29 @@ local function str_to_id(s)
 end
 
 local function get_comp(uid, ...)
-    if uid == nil or uid == 0 then
+    local lid = uid_to_lua_id(uid)
+    if lid == nil then
         return nil
     end
-    local ok, r1, r2, r3, r4, r5, r6 = safe_call(GetComponentData, uid, ...)
+    local ok, r1, r2, r3, r4, r5, r6 = safe_call(GetComponentData, lid, ...)
     if not ok then
         return nil
     end
     return r1, r2, r3, r4, r5, r6
+end
+
+local function c_str(fn, uid)
+    if uid == nil or uid == 0 then
+        return nil
+    end
+    local ok, ptr = pcall(fn, uid)
+    if ok and ptr ~= nil then
+        local ok_s, str = pcall(ffi.string, ptr)
+        if ok_s then
+            return clean_text(str)
+        end
+    end
+    return nil
 end
 
 local function get_game_time()
@@ -127,8 +174,8 @@ local function get_sector_of(uid)
         return C.GetContextByClass(uid, "sector", true)
     end)
     if ok and sec_id ~= nil and sec_id ~= 0 then
-        local name = get_comp(sec_id, "name")
-        return sec_id, name
+        local name = get_comp(sec_id, "name") or c_str(C.GetComponentName, sec_id)
+        return sec_id, clean_text(name)
     end
     return nil, nil
 end
@@ -153,19 +200,45 @@ end
 local function describe_ship(uid)
     local name, idcode, hull, shield, class_name, macro =
         get_comp(uid, "name", "idcode", "hullpercent", "shieldpercent", "class", "macro")
+    name = clean_text(name) or c_str(C.GetComponentName, uid)
+    idcode = idcode or c_str(C.GetObjectIDCode, uid)
+    class_name = class_name or c_str(C.GetComponentClass, uid)
     local _, sector_name = get_sector_of(uid)
-    local pilot_name = get_comp(uid, "assignedpilot")
+    local pilot_name, owner = get_comp(uid, "assignedpilot", "owner")
     return {
         ship_id = id_to_str(uid),
         idcode = idcode,
         name = name,
         class = class_name,
         macro = macro,
+        owner = owner,
         sector = sector_name,
         hull_pct = hull,
         shield_pct = shield,
-        pilot = pilot_name,
+        pilot = clean_text(pilot_name),
     }
+end
+
+local function sanitize_logbook(entries)
+    if type(entries) ~= "table" then
+        return {}
+    end
+    local out = {}
+    for i = 1, #entries do
+        local e = entries[i]
+        if type(e) == "table" then
+            out[#out + 1] = {
+                time = e.time,
+                category = e.category,
+                title = clean_text(e.title),
+                text = clean_text(e.text),
+                entityname = clean_text(e.entityname),
+                factionname = clean_text(e.factionname),
+                money = e.money,
+            }
+        end
+    end
+    return out
 end
 
 -- Registered MD cues advertised to `run_cue(cue="__list__")`
@@ -265,7 +338,7 @@ function handlers.snapshot(params)
 
         local ok_lb, lb = safe_call(GetLogbook, 1, 5)
         if ok_lb and type(lb) == "table" then
-            snap.recent_logbook = lb
+            snap.recent_logbook = sanitize_logbook(lb)
         end
     end
 
@@ -306,13 +379,62 @@ function handlers.sector_info(params)
     params = type(params) == "table" and params or {}
     local ship_uid = get_player_ship_id()
     local sec_uid, sec_name = get_sector_of(ship_uid)
-    local owner = sec_uid and get_comp(sec_uid, "owner") or nil
+    local owner, sunlight, population = get_comp(sec_uid, "owner", "sunlight", "population")
+
+    -- Enumerate stations and gates inside this sector via GetContainedObjectsByOwner / GetChildren
+    local stations = {}
+    local gates = {}
+    local sec_lid = uid_to_lua_id(sec_uid)
+    if sec_lid and type(GetContainedStations) == "function" then
+        local ok_st, st_list = pcall(GetContainedStations, sec_lid, true)
+        if ok_st and type(st_list) == "table" then
+            for i = 1, math.min(#st_list, 40) do
+                local st_lid = st_list[i]
+                local st_name, st_idcode, st_owner, st_hull =
+                    safe_call(GetComponentData, st_lid, "name", "idcode", "owner", "hullpercent")
+                -- Note: safe_call returns (ok, r1, r2, ...)
+                if st_name then
+                    local ok_d, n, ic, ow, hu = safe_call(GetComponentData, st_lid, "name", "idcode", "owner", "hullpercent")
+                    if ok_d then
+                        stations[#stations + 1] = {
+                            station_id = tostring(st_lid),
+                            name = clean_text(n),
+                            idcode = ic,
+                            owner = ow,
+                            hull_pct = hu,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    if sec_lid and type(GetGates) == "function" then
+        local ok_g, g_list = pcall(GetGates, sec_lid)
+        if ok_g and type(g_list) == "table" then
+            for i = 1, math.min(#g_list, 20) do
+                local ok_d, gname, gdest = safe_call(GetComponentData, g_list[i], "name", "destination")
+                if ok_d then
+                    gates[#gates + 1] = {
+                        gate_id = tostring(g_list[i]),
+                        name = clean_text(gname),
+                        destination = gdest and tostring(gdest) or nil,
+                    }
+                end
+            end
+        end
+    end
+
     return true, {
         requested_sector = params.sector,
         sector_id = id_to_str(sec_uid),
         sector = sec_name,
         owner = owner,
-        note = "Phase 2 will expand full station/contact enumeration once calibrated against live X4 v9.00 C.* APIs.",
+        sunlight = sunlight,
+        population = population,
+        station_count = #stations,
+        stations = stations,
+        gate_count = #gates,
+        gates = gates,
     }
 end
 
@@ -351,7 +473,8 @@ function handlers.logbook(params)
     if not ok then
         return false, "GetLogbook unavailable in current UI context: " .. tostring(entries)
     end
-    return true, { count = type(entries) == "table" and #entries or 0, entries = entries or {} }
+    local cleaned = sanitize_logbook(entries)
+    return true, { count = #cleaned, entries = cleaned }
 end
 
 function handlers.missions(_params)
@@ -533,9 +656,14 @@ local function on_update()
             reload_delay_frames = reload_delay_frames - 1
         else
             pending_reload = false
-            Sock.shutdown()
-            if type(ReloadUI) == "function" then
+            if type(ExecuteDebugCommand) == "function" then
+                Sock.shutdown()
+                ExecuteDebugCommand("reloadui", "")
+            elseif type(ReloadUI) == "function" then
+                Sock.shutdown()
                 ReloadUI()
+            else
+                log_msg("reload_ui requested, but neither ExecuteDebugCommand nor ReloadUI is available; keeping socket open.")
             end
         end
     end

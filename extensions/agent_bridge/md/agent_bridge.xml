@@ -44,7 +44,7 @@
         <cue name="AgentBridge_AlertAttacked" instantiate="true">
           <conditions>
             <event_player_owned_attacked />
-            <check_value value="event.param.exists and not event.param.isclass.drone" />
+            <check_value value="event.param.exists and not event.param.isunit" />
             <check_value value="event.param.hullpercentage lt 85" />
             <check_value value="not event.param2.exists or event.param2.owner != faction.player" />
             <check_value value="player.age ge (AgentBridge_Init.$LastAttackAlert + 15s)" />
@@ -62,7 +62,7 @@
         <cue name="AgentBridge_AlertDestroyed" instantiate="true">
           <conditions>
             <event_player_owned_destroyed />
-            <check_value value="event.param.exists and not event.param.isclass.drone" />
+            <check_value value="event.param.exists and not event.param.isunit" />
             <check_value value="player.age ge (AgentBridge_Init.$LastDestroyAlert + 5s)" />
           </conditions>
           <actions>
