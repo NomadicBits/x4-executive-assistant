@@ -117,8 +117,14 @@ class LegionBackend:
         self._discovered_model: Optional[str] = None
         self.max_tool_steps = max_tool_steps
         self.native_tools_supported: Optional[bool] = None
+        self.enable_thinking = os.environ.get("X4_LLM_THINKING", "false").lower() in ("1", "true", "yes")
         self.history: list[dict[str, Any]] = []
         self.system_prompt = _load_system_prompt()
+
+    def _extra_body(self, model: str) -> Optional[dict[str, Any]]:
+        if "qwen3" in model.lower() and not self.enable_thinking:
+            return {"chat_template_kwargs": {"enable_thinking": False}}
+        return None
 
     def reset(self) -> None:
         self.history.clear()
@@ -175,17 +181,21 @@ class LegionBackend:
         messages.extend(self.history[-16:])
         messages.append({"role": "user", "content": user_text})
 
+        extra = self._extra_body(model)
         called: list[str] = []
         reply = ""
         for _ in range(self.max_tool_steps):
-            resp = self.client.chat.completions.create(
-                model=model,
-                messages=messages,  # type: ignore[arg-type]
-                tools=tools,  # type: ignore[arg-type]
-                tool_choice="auto",
-                temperature=0.2,
-                max_tokens=320,
-            )
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "temperature": 0.2,
+                "max_tokens": 320,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
+            resp = self.client.chat.completions.create(**kwargs)
             msg = resp.choices[0].message
             if msg.tool_calls:
                 messages.append(msg.model_dump(exclude_none=True))
@@ -218,15 +228,19 @@ class LegionBackend:
         messages.extend(self.history[-16:])
         messages.append({"role": "user", "content": user_text})
 
+        extra = self._extra_body(model)
         called: list[str] = []
         reply = ""
         for _ in range(self.max_tool_steps):
-            resp = self.client.chat.completions.create(
-                model=model,
-                messages=messages,  # type: ignore[arg-type]
-                temperature=0.15,
-                max_tokens=320,
-            )
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.15,
+                "max_tokens": 320,
+            }
+            if extra:
+                kwargs["extra_body"] = extra
+            resp = self.client.chat.completions.create(**kwargs)
             content = (resp.choices[0].message.content or "").strip()
             tc = _extract_json_tool_call(content)
             if tc is not None:
