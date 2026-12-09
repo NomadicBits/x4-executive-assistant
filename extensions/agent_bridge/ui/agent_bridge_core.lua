@@ -8,7 +8,7 @@ local C = ffi.C
 local JSON = _G.AgentBridgeJSON
 local Sock = _G.AgentBridgeSocket
 
-local BRIDGE_VERSION = "2.0.1-live"
+local BRIDGE_VERSION = "2.0.2-live"
 local pending_reload = false
 local reload_delay_frames = 0
 local last_cue_result = nil
@@ -198,13 +198,20 @@ local function get_player_ships_raw()
 end
 
 local function describe_ship(uid)
-    local name, idcode, hull, shield, class_name, macro =
-        get_comp(uid, "name", "idcode", "hullpercent", "shieldpercent", "class", "macro")
+    local name, idcode, hull, shield, macro =
+        get_comp(uid, "name", "idcode", "hullpercent", "shieldpercent", "macro")
     name = clean_text(name) or c_str(C.GetComponentName, uid)
     idcode = idcode or c_str(C.GetObjectIDCode, uid)
-    class_name = class_name or c_str(C.GetComponentClass, uid)
+    local class_name = c_str(C.GetComponentClass, uid)
     local _, sector_name = get_sector_of(uid)
-    local pilot_name, owner = get_comp(uid, "assignedpilot", "owner")
+    local pilot_lid, owner = get_comp(uid, "assignedpilot", "owner")
+    local pilot_name = nil
+    if pilot_lid ~= nil then
+        local ok_p, pn = safe_call(GetComponentData, pilot_lid, "name")
+        if ok_p and type(pn) == "string" then
+            pilot_name = clean_text(pn)
+        end
+    end
     return {
         ship_id = id_to_str(uid),
         idcode = idcode,
@@ -215,7 +222,7 @@ local function describe_ship(uid)
         sector = sector_name,
         hull_pct = hull,
         shield_pct = shield,
-        pilot = clean_text(pilot_name),
+        pilot = pilot_name,
     }
 end
 
@@ -379,7 +386,7 @@ function handlers.sector_info(params)
     params = type(params) == "table" and params or {}
     local ship_uid = get_player_ship_id()
     local sec_uid, sec_name = get_sector_of(ship_uid)
-    local owner, sunlight, population = get_comp(sec_uid, "owner", "sunlight", "population")
+    local owner, sunlight = get_comp(sec_uid, "owner", "sunlight")
 
     -- Enumerate stations and gates inside this sector via GetContainedObjectsByOwner / GetChildren
     local stations = {}
@@ -430,7 +437,6 @@ function handlers.sector_info(params)
         sector = sec_name,
         owner = owner,
         sunlight = sunlight,
-        population = population,
         station_count = #stations,
         stations = stations,
         gate_count = #gates,
