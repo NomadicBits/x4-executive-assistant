@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<content id="agent_bridge"
+         name="X4 Executive Assistant Bridge"
+         description="Non-blocking LuaJIT FFI TCP bridge and Mission Director cue registry for the X4 Executive Assistant MCP server (native Linux X4 v9.00). Requires Protected UI Mode disabled."
+         author="NomadicBits"
+         version="010"
+         date="2026-12-09"
+         save="false">
+  <text language="44" name="X4 Executive Assistant Bridge" description="Non-blocking LuaJIT FFI TCP bridge and Mission Director cue registry for the X4 Executive Assistant MCP server." />
+  <dependency version="750" />
+</content>

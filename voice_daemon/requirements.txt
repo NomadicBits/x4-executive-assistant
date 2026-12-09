@@ -1,0 +1,5 @@
+evdev>=1.7.0
+numpy>=1.26.0
+requests>=2.32.0
+sounddevice>=0.4.7
+soundfile>=0.12.1

@@ -1,0 +1,41 @@
+# Standby Podman Quadlet for Legion (DGX Spark GB10)
+# Stage at: legion:~/vllm-qwen35-122b.container
+# To activate:
+#   1. Store HF_TOKEN in ~/.config/vllm/hf.env (chmod 600): HF_TOKEN=<your_token>
+#   2. systemctl --user stop vllm.service
+#   3. mv ~/.config/containers/systemd/vllm.container ~/vllm-llama33-70b.container
+#   4. cp ~/vllm-qwen35-122b.container ~/.config/containers/systemd/vllm.container
+#   5. systemctl --user daemon-reload && systemctl --user start vllm.service
+
+[Unit]
+Description=vLLM Qwen3.5-122B-A10B-NVFP4 (Official NVIDIA vLLM Engine - Standby Profile)
+
+[Container]
+Environment=VLLM_CACHE_ROOT=/cache/vllm
+Environment=HF_HOME=/cache/huggingface
+Environment=NVIDIA_VISIBLE_DEVICES=all
+Environment=NVIDIA_DRIVER_CAPABILITIES=all
+Environment=VLLM_NVFP4_GEMM_BACKEND=marlin
+EnvironmentFile=%h/.config/vllm/hf.env
+ContainerName=vllm
+Image=nvcr.io/nvidia/vllm:26.04-py3
+Network=ai.network
+PublishPort=0.0.0.0:8000:8000
+Volume=%h/.cache/huggingface:/cache/huggingface:rw
+Volume=%h/.cache/vllm:/cache/vllm:rw
+Volume=/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.580.173.02:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.1:ro
+Volume=/usr/lib/aarch64-linux-gnu/libnvidia-ml.so.580.173.02:/usr/lib/aarch64-linux-gnu/libnvidia-ml.so:ro
+Volume=/usr/lib/aarch64-linux-gnu/libcuda.so.580.173.02:/usr/lib/aarch64-linux-gnu/libcuda.so.1:ro
+Volume=/usr/lib/aarch64-linux-gnu/libcuda.so.580.173.02:/usr/lib/aarch64-linux-gnu/libcuda.so:ro
+AddDevice=/dev/nvidia0
+AddDevice=/dev/nvidiactl
+AddDevice=/dev/nvidia-uvm
+AddDevice=/dev/nvidia-uvm-tools
+SecurityLabelDisable=true
+Exec=vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 --host 0.0.0.0 --port 8000 --quantization modelopt_fp4 --kv-cache-dtype fp8_e4m3 --max-model-len 65536 --gpu-memory-utilization 0.85 --trust-remote-code --enable-prefix-caching --reasoning-parser qwen3 --tool-call-parser qwen3_coder --enable-auto-tool-choice
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

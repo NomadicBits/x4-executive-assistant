@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.env
+*.env
+*.log
+*.zip
+*.wav
+*.mp3
+*.so
+x4_mod_backups/

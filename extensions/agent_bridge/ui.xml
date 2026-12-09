@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<addon name="agent_bridge" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../core/coreaddon.xsd">
+  <environment type="menus">
+    <file name="ui/agent_bridge_json.lua" />
+    <file name="ui/agent_bridge_socket.lua" />
+    <file name="ui/agent_bridge_core.lua" />
+    <dependency name="ego_detailmonitor" />
+  </environment>
+</addon>

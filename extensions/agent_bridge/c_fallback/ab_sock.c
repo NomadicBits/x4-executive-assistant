@@ -1,0 +1,181 @@
+/*
+ * ab_sock.c -- Self-contained Lua 5.1 / LuaJIT C module for X4: Foundations (Linux x86_64).
+ *
+ * Exposes `luaopen_ab_sock(lua_State *L)` loaded via X4's `package.loadlib`
+ * (works natively when Protected UI Mode is disabled, even when X4's sandbox
+ * restricts ffi.C/ffi.load).
+ *
+ * Uses only the stable Lua 5.1 C ABI symbols already exported by X4's
+ * libluajit-5.1.so.2 and standard glibc POSIX sockets — zero external dev
+ * packages required to compile.
+ *
+ * Build on Triton:
+ *   gcc -O2 -shared -fPIC -o libab_sock.so ab_sock.c
+ */
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* Minimal Lua 5.1 / LuaJIT 2.x C ABI declarations */
+typedef struct lua_State lua_State;
+typedef int (*lua_CFunction)(lua_State *L);
+typedef ptrdiff_t lua_Integer;
+
+extern void        lua_createtable(lua_State *L, int narr, int nrec);
+extern void        lua_pushcclosure(lua_State *L, lua_CFunction fn, int n);
+extern void        lua_setfield(lua_State *L, int idx, const char *k);
+extern lua_Integer lua_tointeger(lua_State *L, int idx);
+extern const char *lua_tolstring(lua_State *L, int idx, size_t *len);
+extern void        lua_pushinteger(lua_State *L, lua_Integer n);
+extern void        lua_pushlstring(lua_State *L, const char *s, size_t l);
+extern void        lua_pushstring(lua_State *L, const char *s);
+extern void        lua_pushboolean(lua_State *L, int b);
+extern void        lua_pushnil(lua_State *L);
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+/* start(port) -> server_fd | (nil, errmsg) */
+static int l_start(lua_State *L) {
+    int port = (int)lua_tointeger(L, 1);
+    if (port <= 0 || port > 65535) port = 9000;
+
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, strerror(errno));
+        return 2;
+    }
+
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+
+    if (set_nonblocking(fd) < 0) {
+        int e = errno;
+        close(fd);
+        lua_pushnil(L);
+        lua_pushstring(L, strerror(e));
+        return 2;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 only */
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int e = errno;
+        close(fd);
+        lua_pushnil(L);
+        lua_pushstring(L, strerror(e));
+        return 2;
+    }
+
+    if (listen(fd, 8) < 0) {
+        int e = errno;
+        close(fd);
+        lua_pushnil(L);
+        lua_pushstring(L, strerror(e));
+        return 2;
+    }
+
+    lua_pushinteger(L, fd);
+    return 1;
+}
+
+/* accept(server_fd) -> client_fd | nil */
+static int l_accept(lua_State *L) {
+    int sfd = (int)lua_tointeger(L, 1);
+    if (sfd < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    int cfd = accept(sfd, NULL, NULL);
+    if (cfd < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (set_nonblocking(cfd) < 0) {
+        close(cfd);
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushinteger(L, cfd);
+    return 1;
+}
+
+/* recv(client_fd) -> data_str (>0 bytes), "" (EAGAIN/EINTR), or nil (EOF/error) */
+static int l_recv(lua_State *L) {
+    int cfd = (int)lua_tointeger(L, 1);
+    char buf[8192];
+    ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+    if (n > 0) {
+        lua_pushlstring(L, buf, (size_t)n);
+        return 1;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+/* send(client_fd, data_str) -> bytes_sent (>=0, 0 on EAGAIN) | nil (error) */
+static int l_send(lua_State *L) {
+    int cfd = (int)lua_tointeger(L, 1);
+    size_t len = 0;
+    const char *data = lua_tolstring(L, 2, &len);
+    if (!data || len == 0) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    ssize_t n = send(cfd, data, len, MSG_NOSIGNAL);
+    if (n >= 0) {
+        lua_pushinteger(L, (lua_Integer)n);
+        return 1;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+/* close(fd) -> true */
+static int l_close(lua_State *L) {
+    int fd = (int)lua_tointeger(L, 1);
+    if (fd >= 0) close(fd);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static void reg_fn(lua_State *L, const char *name, lua_CFunction fn) {
+    lua_pushcclosure(L, fn, 0);
+    lua_setfield(L, -2, name);
+}
+
+int luaopen_ab_sock(lua_State *L) {
+    lua_createtable(L, 0, 5);
+    reg_fn(L, "start", l_start);
+    reg_fn(L, "accept", l_accept);
+    reg_fn(L, "recv", l_recv);
+    reg_fn(L, "send", l_send);
+    reg_fn(L, "close", l_close);
+    return 1;
+}

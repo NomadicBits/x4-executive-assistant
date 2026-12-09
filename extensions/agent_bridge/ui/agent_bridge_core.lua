@@ -1,0 +1,564 @@
+-- agent_bridge_core.lua
+-- Main RPC dispatcher, X4 v9.00 state queries, Lua/MD cue bridge, and
+-- frame-tick loop for the X4 Executive Assistant bridge mod.
+
+local ffi = require("ffi")
+local C = ffi.C
+
+local JSON = _G.AgentBridgeJSON
+local Sock = _G.AgentBridgeSocket
+
+local BRIDGE_VERSION = "2.0.0-phase1"
+local pending_reload = false
+local reload_delay_frames = 0
+local last_cue_result = nil
+
+-- Safe FFI declarations (wrapped individually to avoid collisions with X4/other mods)
+local x4_cdefs = {
+    [[typedef uint64_t UniverseID;]],
+    [[UniverseID GetPlayerID(void);]],
+    [[UniverseID GetPlayerOccupiedShipID(void);]],
+    [[UniverseID GetPlayerObjectID(void);]],
+    [[UniverseID GetContextByClass(UniverseID componentid, const char* classname, bool includeself);]],
+    [[bool IsGamePaused(void);]],
+    [[bool IsPlayerInCombat(void);]],
+    [[bool StartAutoPilot(UniverseID targetid);]],
+    [[void StopAutoPilot(void);]],
+    [[bool IsAutoPilotActive(void);]],
+    [[uint32_t GetNumAllFactionShips(const char* factionid);]],
+    [[uint32_t GetAllFactionShips(UniverseID* result, uint32_t resultlen, const char* factionid);]],
+    [[uint32_t GetNumAllFactionStations(const char* factionid);]],
+    [[uint32_t GetAllFactionStations(UniverseID* result, uint32_t resultlen, const char* factionid);]],
+    [[bool RemoveAllOrders(UniverseID controllableid);]],
+}
+
+for _, def in ipairs(x4_cdefs) do
+    pcall(ffi.cdef, def)
+end
+
+local function log_msg(msg)
+    if type(DebugError) == "function" then
+        DebugError("[AgentBridge] " .. tostring(msg))
+    end
+end
+
+local function safe_call(fn, ...)
+    if type(fn) ~= "function" then
+        return false, "function_unavailable"
+    end
+    return pcall(fn, ...)
+end
+
+local function id_to_str(uid)
+    if uid == nil then
+        return nil
+    end
+    local s = tostring(uid)
+    -- Strip LuaJIT cdata ULL suffix (e.g. "12345ULL" -> "12345")
+    s = s:gsub("ULL$", ""):gsub("LL$", "")
+    if s == "0" then
+        return nil
+    end
+    return s
+end
+
+local function str_to_id(s)
+    if s == nil then
+        return nil
+    end
+    local cleaned = tostring(s):gsub("ULL$", ""):gsub("LL$", "")
+    local ok, val = pcall(function()
+        return ffi.cast("UniverseID", tonumber(cleaned) or 0)
+    end)
+    if ok and val ~= 0 then
+        return val
+    end
+    return nil
+end
+
+local function get_comp(uid, ...)
+    if uid == nil or uid == 0 then
+        return nil
+    end
+    local ok, r1, r2, r3, r4, r5, r6 = safe_call(GetComponentData, uid, ...)
+    if not ok then
+        return nil
+    end
+    return r1, r2, r3, r4, r5, r6
+end
+
+local function get_game_time()
+    local ok, t = safe_call(GetCurTime)
+    if ok and type(t) == "number" then
+        return t
+    end
+    local ok2, rt = safe_call(GetCurRealTime)
+    if ok2 and type(rt) == "number" then
+        return rt
+    end
+    return 0
+end
+
+local function get_player_credits()
+    local ok, money = safe_call(GetPlayerMoney)
+    if ok and type(money) == "number" then
+        return money
+    end
+    return nil
+end
+
+local function get_player_ship_id()
+    local ok, uid = pcall(function() return C.GetPlayerOccupiedShipID() end)
+    if ok and uid ~= nil and uid ~= 0 then
+        return uid
+    end
+    local ok2, uid2 = pcall(function() return C.GetPlayerObjectID() end)
+    if ok2 and uid2 ~= nil and uid2 ~= 0 then
+        return uid2
+    end
+    return nil
+end
+
+local function get_sector_of(uid)
+    if not uid or uid == 0 then
+        return nil, nil
+    end
+    local ok, sec_id = pcall(function()
+        return C.GetContextByClass(uid, "sector", true)
+    end)
+    if ok and sec_id ~= nil and sec_id ~= 0 then
+        local name = get_comp(sec_id, "name")
+        return sec_id, name
+    end
+    return nil, nil
+end
+
+local function get_player_ships_raw()
+    local ok_n, count = pcall(function() return tonumber(C.GetNumAllFactionShips("player")) end)
+    if not ok_n or not count or count <= 0 then
+        return {}
+    end
+    local buf = ffi.new("UniverseID[?]", count)
+    local ok_g, filled = pcall(function() return tonumber(C.GetAllFactionShips(buf, count, "player")) end)
+    if not ok_g or not filled then
+        return {}
+    end
+    local ships = {}
+    for i = 0, filled - 1 do
+        ships[#ships + 1] = buf[i]
+    end
+    return ships
+end
+
+local function describe_ship(uid)
+    local name, idcode, hull, shield, class_name, macro =
+        get_comp(uid, "name", "idcode", "hullpercent", "shieldpercent", "class", "macro")
+    local _, sector_name = get_sector_of(uid)
+    local pilot_name = get_comp(uid, "assignedpilot")
+    return {
+        ship_id = id_to_str(uid),
+        idcode = idcode,
+        name = name,
+        class = class_name,
+        macro = macro,
+        sector = sector_name,
+        hull_pct = hull,
+        shield_pct = shield,
+        pilot = pilot_name,
+    }
+end
+
+-- Registered MD cues advertised to `run_cue(cue="__list__")`
+local REGISTERED_CUES = {
+    {
+        name = "ping_md",
+        params = {},
+        description = "Verify Lua -> MD -> Lua round-trip event bridge.",
+    },
+    {
+        name = "alert_test",
+        params = { message = "string (optional)" },
+        description = "Emit a test proactive alert event to subscribed voice daemons.",
+    },
+    {
+        name = "notify_status",
+        params = { text = "string" },
+        description = "Display a Mission Director HUD notification.",
+    },
+}
+
+-- ===========================================================================
+-- RPC Operation Handlers
+-- ===========================================================================
+local handlers = {}
+
+function handlers.ping(_params)
+    local paused = false
+    local ok_p, p = pcall(function() return C.IsGamePaused() end)
+    if ok_p then
+        paused = p == true
+    end
+    return true, {
+        version = BRIDGE_VERSION,
+        transport = Sock.transport,
+        game_time = get_game_time(),
+        paused = paused,
+        clients = #Sock.clients,
+    }
+end
+
+function handlers.subscribe_events(params, client)
+    local enabled = true
+    if type(params) == "table" and params.enabled ~= nil then
+        enabled = params.enabled == true
+    end
+    client.subscribed = enabled
+    return true, { subscribed = client.subscribed }
+end
+
+function handlers.snapshot(params)
+    local detail = (type(params) == "table" and params.detail) or "standard"
+    local ship_uid = get_player_ship_id()
+    local sec_uid, sec_name = get_sector_of(ship_uid)
+
+    local in_combat = false
+    local ok_c, cval = pcall(function() return C.IsPlayerInCombat() end)
+    if ok_c then
+        in_combat = cval == true
+    end
+
+    local paused = false
+    local ok_p, pval = pcall(function() return C.IsGamePaused() end)
+    if ok_p then
+        paused = pval == true
+    end
+
+    local autopilot = false
+    local ok_a, aval = pcall(function() return C.IsAutoPilotActive() end)
+    if ok_a then
+        autopilot = aval == true
+    end
+
+    local snap = {
+        detail = detail,
+        game_time = get_game_time(),
+        paused = paused,
+        in_combat = in_combat,
+        autopilot = autopilot,
+        credits = get_player_credits(),
+        sector_id = id_to_str(sec_uid),
+        sector = sec_name,
+        player_ship = ship_uid and describe_ship(ship_uid) or nil,
+    }
+
+    if detail == "standard" or detail == "full" then
+        local ships = get_player_ships_raw()
+        snap.fleet_count = #ships
+        if detail == "full" then
+            local rows = {}
+            local limit = math.min(#ships, 100)
+            for i = 1, limit do
+                rows[#rows + 1] = describe_ship(ships[i])
+            end
+            snap.fleet = rows
+        end
+
+        local ok_lb, lb = safe_call(GetLogbook, 1, 5)
+        if ok_lb and type(lb) == "table" then
+            snap.recent_logbook = lb
+        end
+    end
+
+    return true, snap
+end
+
+function handlers.fleet(params)
+    params = type(params) == "table" and params or {}
+    local sector_filter = params.sector and string.lower(tostring(params.sector)) or nil
+    local name_filter = params.name_contains and string.lower(tostring(params.name_contains)) or nil
+
+    local raw = get_player_ships_raw()
+    local out = {}
+    for _, uid in ipairs(raw) do
+        local info = describe_ship(uid)
+        local keep = true
+        if sector_filter and info.sector then
+            if not string.find(string.lower(info.sector), sector_filter, 1, true) then
+                keep = false
+            end
+        elseif sector_filter then
+            keep = false
+        end
+        if keep and name_filter then
+            local hay = string.lower((info.name or "") .. " " .. (info.idcode or ""))
+            if not string.find(hay, name_filter, 1, true) then
+                keep = false
+            end
+        end
+        if keep then
+            out[#out + 1] = info
+        end
+    end
+    return true, { count = #out, ships = out }
+end
+
+function handlers.sector_info(params)
+    params = type(params) == "table" and params or {}
+    local ship_uid = get_player_ship_id()
+    local sec_uid, sec_name = get_sector_of(ship_uid)
+    local owner = sec_uid and get_comp(sec_uid, "owner") or nil
+    return true, {
+        requested_sector = params.sector,
+        sector_id = id_to_str(sec_uid),
+        sector = sec_name,
+        owner = owner,
+        note = "Phase 2 will expand full station/contact enumeration once calibrated against live X4 v9.00 C.* APIs.",
+    }
+end
+
+function handlers.station_info(params)
+    params = type(params) == "table" and params or {}
+    local uid = str_to_id(params.station_id)
+    if not uid then
+        return false, "Invalid or missing station_id"
+    end
+    local name, idcode, owner, hull = get_comp(uid, "name", "idcode", "owner", "hullpercent")
+    local _, sector_name = get_sector_of(uid)
+    return true, {
+        station_id = id_to_str(uid),
+        name = name,
+        idcode = idcode,
+        owner = owner,
+        hull_pct = hull,
+        sector = sector_name,
+    }
+end
+
+function handlers.economy(params)
+    params = type(params) == "table" and params or {}
+    return true, {
+        ware = params.ware,
+        scope = params.scope or "current_sector",
+        offers = {},
+        note = "Economy offer querying will be calibrated against X4 v9.00 GetTradeOffers/FindTradeOffers during Phase 2 live testing.",
+    }
+end
+
+function handlers.logbook(params)
+    params = type(params) == "table" and params or {}
+    local last_n = math.max(1, math.min(tonumber(params.last_n) or 20, 100))
+    local ok, entries = safe_call(GetLogbook, 1, last_n, params.category)
+    if not ok then
+        return false, "GetLogbook unavailable in current UI context: " .. tostring(entries)
+    end
+    return true, { count = type(entries) == "table" and #entries or 0, entries = entries or {} }
+end
+
+function handlers.missions(_params)
+    local ok, num = safe_call(GetNumMissions)
+    if not ok then
+        return false, "GetNumMissions unavailable: " .. tostring(num)
+    end
+    local list = {}
+    local count = tonumber(num) or 0
+    for i = 1, math.min(count, 50) do
+        local ok_m, mid, name, desc, diff, mtype, faction, reward = safe_call(GetMissionDetails, i)
+        if ok_m then
+            list[#list + 1] = {
+                id = id_to_str(mid),
+                name = name,
+                description = desc,
+                difficulty = diff,
+                type = mtype,
+                faction = faction,
+                reward = reward,
+            }
+        end
+    end
+    return true, { count = #list, missions = list }
+end
+
+function handlers.order(params)
+    params = type(params) == "table" and params or {}
+    local ship_uid = str_to_id(params.ship_id)
+    if not ship_uid then
+        return false, "Invalid or missing ship_id"
+    end
+    local order_name = tostring(params.order or "")
+    if order_name == "stop" then
+        local ok, res = pcall(function() return C.RemoveAllOrders(ship_uid) end)
+        if not ok then
+            return false, "RemoveAllOrders failed: " .. tostring(res)
+        end
+        return true, { ship_id = id_to_str(ship_uid), order = "stop", cleared = res == true }
+    end
+
+    -- Forward structured order payload to Mission Director handler for full X4 AI-order execution
+    local payload = JSON.encode(params)
+    local ok, err = safe_call(AddUITriggeredEvent, "AgentBridge", "ship_order", payload)
+    if not ok then
+        return false, "Failed to dispatch order to MD: " .. tostring(err)
+    end
+    return true, {
+        ship_id = id_to_str(ship_uid),
+        order = order_name,
+        dispatched_to_md = true,
+    }
+end
+
+function handlers.autopilot(params)
+    params = type(params) == "table" and params or {}
+    local dest = params.destination
+    if not dest or tostring(dest) == "" then
+        pcall(function() C.StopAutoPilot() end)
+        return true, { autopilot = false }
+    end
+    local uid = str_to_id(dest)
+    if uid then
+        local ok, started = pcall(function() return C.StartAutoPilot(uid) end)
+        if ok then
+            return true, { autopilot = started == true, destination = id_to_str(uid) }
+        end
+    end
+    -- Fallback to MD destination resolver (by sector/station name)
+    safe_call(AddUITriggeredEvent, "AgentBridge", "autopilot", tostring(dest))
+    return true, { autopilot_dispatched = true, destination = tostring(dest) }
+end
+
+function handlers.notify(params)
+    params = type(params) == "table" and params or {}
+    local text = tostring(params.text or ""):sub(1, 200)
+    if #text == 0 then
+        return false, "Empty notification text"
+    end
+    local ok, err = safe_call(AddUITriggeredEvent, "AgentBridge", "notify", text)
+    if not ok then
+        return false, "notify dispatch failed: " .. tostring(err)
+    end
+    return true, { notified = true, text = text }
+end
+
+function handlers.run_cue(params)
+    params = type(params) == "table" and params or {}
+    local cue = tostring(params.cue or "")
+    if cue == "__list__" then
+        return true, { cues = REGISTERED_CUES, last_cue_result = last_cue_result }
+    end
+    if cue == "" then
+        return false, "Missing cue name"
+    end
+    local payload = JSON.encode({ cue = cue, params = params.params or {} })
+    local ok, err = safe_call(AddUITriggeredEvent, "AgentBridge", "run_cue", payload)
+    if not ok then
+        return false, "run_cue dispatch failed: " .. tostring(err)
+    end
+    return true, { cue = cue, dispatched = true }
+end
+
+function handlers.reload_ui(_params)
+    -- Defer actual shutdown + ReloadUI() by 2 frames so response flushes to client first
+    pending_reload = true
+    reload_delay_frames = 2
+    return true, { reloading = true, message = "Closing bridge socket and triggering ReloadUI()." }
+end
+
+-- ===========================================================================
+-- Message Dispatch & MD Event Callbacks
+-- ===========================================================================
+local function on_client_line(client, line)
+    local ok_dec, req = pcall(JSON.decode, line)
+    if not ok_dec or type(req) ~= "table" then
+        Sock.queue_send(client, JSON.encode({ ok = false, error = "Invalid JSON request" }))
+        return
+    end
+
+    local req_id = req.id
+    local op = tostring(req.op or "")
+    local fn = handlers[op]
+    if not fn then
+        Sock.queue_send(client, JSON.encode({
+            id = req_id,
+            ok = false,
+            error = "Unknown operation: " .. op,
+        }))
+        return
+    end
+
+    local ok_run, success, data_or_err = pcall(fn, req.params, client)
+    if not ok_run then
+        Sock.queue_send(client, JSON.encode({
+            id = req_id,
+            ok = false,
+            error = "Lua handler exception (" .. op .. "): " .. tostring(success),
+        }))
+        return
+    end
+
+    if success then
+        Sock.queue_send(client, JSON.encode({ id = req_id, ok = true, data = data_or_err }))
+    else
+        Sock.queue_send(client, JSON.encode({ id = req_id, ok = false, error = tostring(data_or_err) }))
+    end
+end
+
+local function on_md_alert(_event_name, param)
+    local payload = tostring(param or "")
+    -- Format from MD: "code|severity|message"
+    local code, severity, message = payload:match("^([^|]+)|([^|]+)|(.*)$")
+    if not code then
+        code, severity, message = "md_alert", "info", payload
+    end
+    local frame = JSON.encode({
+        event = "alert",
+        code = code,
+        severity = severity,
+        message = message,
+        game_time = get_game_time(),
+    })
+    Sock.broadcast_event(frame)
+end
+
+local function on_md_cue_result(_event_name, param)
+    last_cue_result = {
+        game_time = get_game_time(),
+        result = tostring(param or ""),
+    }
+    log_msg("MD cue result: " .. last_cue_result.result)
+end
+
+local function on_update()
+    Sock.poll(on_client_line, 8)
+    if pending_reload then
+        if reload_delay_frames > 0 then
+            reload_delay_frames = reload_delay_frames - 1
+        else
+            pending_reload = false
+            Sock.shutdown()
+            if type(ReloadUI) == "function" then
+                ReloadUI()
+            end
+        end
+    end
+end
+
+local function init()
+    if type(RegisterEvent) == "function" then
+        RegisterEvent("AgentBridge.Alert", on_md_alert)
+        RegisterEvent("AgentBridge.CueResult", on_md_cue_result)
+        RegisterEvent("reloadui", function()
+            Sock.shutdown()
+        end)
+    end
+
+    local started = Sock.start(9000)
+    if started then
+        if type(SetScript) == "function" then
+            SetScript("onUpdate", on_update)
+        end
+        log_msg("Initialized v" .. BRIDGE_VERSION .. " on 127.0.0.1:9000 (" .. Sock.transport .. ")")
+    else
+        log_msg("Failed to start TCP listener: " .. tostring(Sock.last_error))
+    end
+end
+
+init()

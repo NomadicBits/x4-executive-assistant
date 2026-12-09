@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="utf-8"?>
+<mdscript name="AgentBridge"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:noNamespaceSchemaLocation="md.xsd">
+  <cues>
+    <!-- Root persistent cue initializing alert throttling state -->
+    <cue name="AgentBridge_Init" namespace="this">
+      <actions>
+        <set_value name="$LastAttackAlert" exact="0s" />
+        <set_value name="$LastDestroyAlert" exact="0s" />
+        <debug_text text="'[AgentBridge MD] Initialized cue registry and alert watchers.'" filter="general" />
+      </actions>
+      <cues>
+        <!-- Display HUD notifications triggered from Lua -->
+        <cue name="AgentBridge_Notify" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'AgentBridge'" control="'notify'" />
+          </conditions>
+          <actions>
+            <show_notification text="event.param3" timeout="5s" />
+            <debug_text text="'[AgentBridge MD] Notification: ' + event.param3" filter="general" />
+          </actions>
+        </cue>
+
+        <!-- Generic parameterized cue dispatcher (Tier-1 runtime adaptation) -->
+        <cue name="AgentBridge_CueDispatcher" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'AgentBridge'" control="'run_cue'" />
+          </conditions>
+          <actions>
+            <set_value name="$Payload" exact="event.param3" />
+            <debug_text text="'[AgentBridge MD] run_cue payload: ' + $Payload" filter="general" />
+            <do_if value="$Payload" exact="'{&quot;cue&quot;:&quot;ping_md&quot;,&quot;params&quot;:{}}'">
+              <raise_lua_event name="'AgentBridge.CueResult'" param="'ping_md:ok:' + player.age" />
+            </do_if>
+            <do_elseif value="typeof $Payload == datatype.string and $Payload != ''">
+              <raise_lua_event name="'AgentBridge.Alert'" param="'cue_trigger|info|Cue dispatched: ' + $Payload" />
+              <raise_lua_event name="'AgentBridge.CueResult'" param="'dispatched:' + $Payload" />
+            </do_elseif>
+          </actions>
+        </cue>
+
+        <!-- Proactive alert: player-owned ship or station taking hull damage (<85%) -->
+        <cue name="AgentBridge_AlertAttacked" instantiate="true">
+          <conditions>
+            <event_player_owned_attacked />
+            <check_value value="event.param.exists and not event.param.isclass.drone" />
+            <check_value value="event.param.hullpercentage lt 85" />
+            <check_value value="not event.param2.exists or event.param2.owner != faction.player" />
+            <check_value value="player.age ge (AgentBridge_Init.$LastAttackAlert + 15s)" />
+          </conditions>
+          <actions>
+            <set_value name="AgentBridge_Init.$LastAttackAlert" exact="player.age" />
+            <set_value name="$VictimName" exact="event.param.knownname" />
+            <set_value name="$SectorName" exact="if event.param.sector.exists then event.param.sector.knownname else 'unknown space'" />
+            <raise_lua_event name="'AgentBridge.Alert'"
+                             param="'ship_attacked|warning|' + $VictimName + ' is taking hull damage in ' + $SectorName" />
+          </actions>
+        </cue>
+
+        <!-- Proactive alert: player-owned ship or station destroyed -->
+        <cue name="AgentBridge_AlertDestroyed" instantiate="true">
+          <conditions>
+            <event_player_owned_destroyed />
+            <check_value value="event.param.exists and not event.param.isclass.drone" />
+            <check_value value="player.age ge (AgentBridge_Init.$LastDestroyAlert + 5s)" />
+          </conditions>
+          <actions>
+            <set_value name="AgentBridge_Init.$LastDestroyAlert" exact="player.age" />
+            <set_value name="$LostName" exact="event.param.knownname" />
+            <set_value name="$LostSector" exact="if event.param.sector.exists then event.param.sector.knownname else 'unknown space'" />
+            <raise_lua_event name="'AgentBridge.Alert'"
+                             param="'ship_destroyed|critical|Lost ' + $LostName + ' in ' + $LostSector" />
+          </actions>
+        </cue>
+      </cues>
+    </cue>
+  </cues>
+</mdscript>
