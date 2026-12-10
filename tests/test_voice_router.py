@@ -11,6 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "voice_daemon"))
 
 import backends  # noqa: E402
+import x4_game_watcher  # noqa: E402
 
 
 class TestHybridRouter(unittest.TestCase):
@@ -67,6 +68,20 @@ class TestHybridRouter(unittest.TestCase):
         self.assertEqual(tc["tool"], "get_state_snapshot")
         self.assertEqual(tc["arguments"], {"detail": "minimal"})
         self.assertIsNone(backends._extract_json_tool_call("You are in Argon Prime with ten thousand credits."))
+
+    def test_x4_game_watcher_cmdline_matching(self) -> None:
+        self.assertTrue(
+            x4_game_watcher.is_x4_cmdline(
+                ["/path/to/reaper", "SteamLaunch", "AppId=392160", "--", "/path/to/X4 Foundations/testandlaunch"]
+            )
+        )
+        self.assertTrue(x4_game_watcher.is_x4_cmdline(["./X4", "-logfile", "debuglog.txt"]))
+        self.assertTrue(
+            x4_game_watcher.is_x4_cmdline(["/home/user/.local/share/Steam/steamapps/common/X4 Foundations/X4"])
+        )
+        self.assertFalse(x4_game_watcher.is_x4_cmdline(["/usr/bin/python3", "/home/user/voice_daemon/x4_voice_daemon.py"]))
+        self.assertFalse(x4_game_watcher.is_x4_cmdline(["/usr/bin/python3", "/home/user/mcp_server/x4_mcp_server.py"]))
+        self.assertFalse(x4_game_watcher.is_x4_cmdline([]))
 
 
 if __name__ == "__main__":

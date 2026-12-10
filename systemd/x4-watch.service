@@ -1,0 +1,16 @@
+[Unit]
+Description=X4: Foundations Process Watcher (auto-starts/stops x4-mcp and x4-voice with the game)
+After=default.target
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+Environment=X4_WATCH_SERVICES=x4-mcp.service x4-voice.service
+Environment=X4_WATCH_POLL_SEC=3.0
+Environment=X4_WATCH_STOP_GRACE_SEC=8.0
+ExecStart=/usr/bin/python3 %h/src/x4-executive-assistant/voice_daemon/x4_game_watcher.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
