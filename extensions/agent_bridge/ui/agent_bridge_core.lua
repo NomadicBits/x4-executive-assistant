@@ -8,7 +8,7 @@ local C = ffi.C
 local JSON = _G.AgentBridgeJSON
 local Sock = _G.AgentBridgeSocket
 
-local BRIDGE_VERSION = "2.0.4-live"
+local BRIDGE_VERSION = "2.0.5-live"
 local pending_reload = false
 local reload_delay_frames = 0
 local last_cue_result = nil
@@ -446,30 +446,44 @@ function handlers.fleet(params)
     params = type(params) == "table" and params or {}
     local sector_filter = params.sector and string.lower(tostring(params.sector)) or nil
     local name_filter = params.name_contains and string.lower(tostring(params.name_contains)) or nil
+    local max_rows = tonumber(params.limit) or 100
+    if max_rows < 1 then max_rows = 1 end
+    if max_rows > 250 then max_rows = 250 end
 
     local raw = get_player_ships_raw()
+    local total_fleet = #raw
+    local matched = 0
     local out = {}
     for _, uid in ipairs(raw) do
-        local info = describe_ship(uid)
         local keep = true
-        if sector_filter and info.sector then
-            if not string.find(string.lower(info.sector), sector_filter, 1, true) then
+        if sector_filter then
+            local _, sec_name = get_sector_of(uid)
+            if not sec_name or not string.find(string.lower(sec_name), sector_filter, 1, true) then
                 keep = false
             end
-        elseif sector_filter then
-            keep = false
         end
         if keep and name_filter then
-            local hay = string.lower((info.name or "") .. " " .. (info.idcode or ""))
+            local nm = c_str(C.GetComponentName, uid) or ""
+            local ic = c_str(C.GetObjectIDCode, uid) or ""
+            local hay = string.lower(nm .. " " .. ic)
             if not string.find(hay, name_filter, 1, true) then
                 keep = false
             end
         end
         if keep then
-            out[#out + 1] = info
+            matched = matched + 1
+            if #out < max_rows then
+                out[#out + 1] = describe_ship(uid)
+            end
         end
     end
-    return true, { count = #out, ships = out }
+    return true, {
+        total_fleet_count = total_fleet,
+        matched_count = matched,
+        count = #out,
+        truncated = matched > #out,
+        ships = out,
+    }
 end
 
 function handlers.sector_info(params)

@@ -39,6 +39,62 @@ extern void        lua_pushstring(lua_State *L, const char *s);
 extern void        lua_pushboolean(lua_State *L, int b);
 extern void        lua_pushnil(lua_State *L);
 
+#define MAX_TRACKED_CLIENTS 64
+
+/* Process-global FD registry: survives X4 Lua state teardowns on save-load / F9 / reloadui
+ * so stale listening sockets and orphaned clients are closed automatically on re-init. */
+static int g_server_fd = -1;
+static int g_client_fds[MAX_TRACKED_CLIENTS];
+static int g_clients_init = 0;
+
+static void init_client_table(void) {
+    if (!g_clients_init) {
+        for (int i = 0; i < MAX_TRACKED_CLIENTS; i++) {
+            g_client_fds[i] = -1;
+        }
+        g_clients_init = 1;
+    }
+}
+
+static void track_client(int fd) {
+    init_client_table();
+    for (int i = 0; i < MAX_TRACKED_CLIENTS; i++) {
+        if (g_client_fds[i] == -1) {
+            g_client_fds[i] = fd;
+            return;
+        }
+    }
+}
+
+static void untrack_fd(int fd) {
+    if (fd < 0) return;
+    if (fd == g_server_fd) {
+        g_server_fd = -1;
+        return;
+    }
+    init_client_table();
+    for (int i = 0; i < MAX_TRACKED_CLIENTS; i++) {
+        if (g_client_fds[i] == fd) {
+            g_client_fds[i] = -1;
+            return;
+        }
+    }
+}
+
+static void close_all_tracked(void) {
+    init_client_table();
+    for (int i = 0; i < MAX_TRACKED_CLIENTS; i++) {
+        if (g_client_fds[i] >= 0) {
+            close(g_client_fds[i]);
+            g_client_fds[i] = -1;
+        }
+    }
+    if (g_server_fd >= 0) {
+        close(g_server_fd);
+        g_server_fd = -1;
+    }
+}
+
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -50,6 +106,9 @@ static int l_start(lua_State *L) {
     int port = (int)lua_tointeger(L, 1);
     if (port <= 0 || port > 65535) port = 9000;
 
+    /* Always reap any orphaned server/client FDs left behind by a prior Lua state */
+    close_all_tracked();
+
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) {
         lua_pushnil(L);
@@ -57,11 +116,10 @@ static int l_start(lua_State *L) {
         return 2;
     }
 
+    /* Use SO_REUSEADDR only (NEVER SO_REUSEPORT, which causes Linux to load-balance
+     * connections onto zombie listen sockets from torn-down Lua states). */
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-#ifdef SO_REUSEPORT
-    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
 
     if (set_nonblocking(fd) < 0) {
         int e = errno;
@@ -93,6 +151,7 @@ static int l_start(lua_State *L) {
         return 2;
     }
 
+    g_server_fd = fd;
     lua_pushinteger(L, fd);
     return 1;
 }
@@ -114,6 +173,7 @@ static int l_accept(lua_State *L) {
         lua_pushnil(L);
         return 1;
     }
+    track_client(cfd);
     lua_pushinteger(L, cfd);
     return 1;
 }
@@ -160,7 +220,10 @@ static int l_send(lua_State *L) {
 /* close(fd) -> true */
 static int l_close(lua_State *L) {
     int fd = (int)lua_tointeger(L, 1);
-    if (fd >= 0) close(fd);
+    if (fd >= 0) {
+        untrack_fd(fd);
+        close(fd);
+    }
     lua_pushboolean(L, 1);
     return 1;
 }

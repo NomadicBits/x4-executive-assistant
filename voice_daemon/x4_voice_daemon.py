@@ -153,20 +153,50 @@ def run_voice_daemon(router: HybridRouter) -> None:
     if agy_code is not None:
         watched_codes.add(agy_code)
 
-    devices = []
-    for path in evdev.list_devices():
-        try:
-            dev = evdev.InputDevice(path)
-            caps = set(dev.capabilities().get(evdev.ecodes.EV_KEY, []))
-            if caps & watched_codes:
-                devices.append(dev)
-        except (PermissionError, OSError):
-            continue
+    sel = selectors.DefaultSelector()
+    devices_by_path: dict[str, evdev.InputDevice] = {}
 
-    if not devices:
-        sys.exit(
-            f"No input device emits {HOTKEY_PRIMARY} or missing /dev/input permissions "
-            "(ensure user is in the 'input' group)."
+    def attach_new_devices(announce: bool = True) -> int:
+        added = 0
+        for path in sorted(evdev.list_devices()):
+            if path in devices_by_path:
+                continue
+            try:
+                dev = evdev.InputDevice(path)
+                caps = set(dev.capabilities().get(evdev.ecodes.EV_KEY, []))
+                if caps & watched_codes:
+                    sel.register(dev, selectors.EVENT_READ)
+                    devices_by_path[path] = dev
+                    added += 1
+                    if announce:
+                        print(f"[voice] attached input device: {path} ({dev.name})", flush=True)
+                else:
+                    dev.close()
+            except (PermissionError, OSError):
+                continue
+        return added
+
+    def detach_device(dev: evdev.InputDevice) -> None:
+        path = getattr(dev, "path", "")
+        name = getattr(dev, "name", "unknown")
+        try:
+            sel.unregister(dev)
+        except (KeyError, ValueError):
+            pass
+        if path in devices_by_path:
+            del devices_by_path[path]
+        try:
+            dev.close()
+        except OSError:
+            pass
+        print(f"[voice] detached input device: {path} ({name})", flush=True)
+
+    attach_new_devices(announce=True)
+    if not devices_by_path:
+        print(
+            f"[voice] warning: no input device currently emits {HOTKEY_PRIMARY}; "
+            "will keep polling for hotplugged/wireless keyboards...",
+            flush=True,
         )
 
     recording = threading.Event()
@@ -241,25 +271,45 @@ def run_voice_daemon(router: HybridRouter) -> None:
 
     threading.Thread(target=alert_listener_loop, args=(tts,), daemon=True).start()
 
-    sel = selectors.DefaultSelector()
-    for dev in devices:
-        sel.register(dev, selectors.EVENT_READ)
-
     extra = f" | Hold [{HOTKEY_AGY}] for Antigravity" if agy_code else ""
     print(
-        f"[voice] ready (mode={router.mode}) on {len(devices)} input device(s). "
+        f"[voice] ready (mode={router.mode}) on {len(devices_by_path)} input device(s). "
         f"Hold [{HOTKEY_PRIMARY}] to talk{extra}. Ctrl+C to quit.",
         flush=True,
     )
 
+    last_rescan = time.monotonic()
+    rescan_interval = 2.0
+
     try:
         while not stop_event.is_set():
+            now = time.monotonic()
+            if (now - last_rescan) >= rescan_interval:
+                last_rescan = now
+                attach_new_devices(announce=True)
+
+            if not devices_by_path:
+                time.sleep(0.5)
+                continue
+
             for key, _ in sel.select(timeout=1.0):
-                for event in key.fileobj.read():
+                dev = key.fileobj
+                dev_fd = dev.fd
+                try:
+                    events = list(dev.read())
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    # Wireless keyboard went to sleep / disconnected (e.g. ENODEV)
+                    if active_dev_fd[0] == dev_fd:
+                        stop_rec(dev_fd)
+                    detach_device(dev)
+                    continue
+
+                for event in events:
                     if event.type != evdev.ecodes.EV_KEY or event.code not in watched_codes:
                         continue
                     forced: Optional[Literal["legion", "agy"]] = "agy" if event.code == agy_code else None
-                    dev_fd = key.fileobj.fd
                     if event.value == 1:
                         start_rec(forced, dev_fd)
                     elif event.value == 0:

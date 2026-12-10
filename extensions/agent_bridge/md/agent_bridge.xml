@@ -40,30 +40,32 @@
           </actions>
         </cue>
 
-        <!-- Proactive alert: player-owned ship or station taking hull damage (<85%) -->
+        <!-- Proactive alert: player-owned ship or station taking hull damage (<80%) -->
+        <!-- event_player_owned_attacked: object = attacked player asset, param = attacker, param2 = kill method -->
         <cue name="AgentBridge_AlertAttacked" instantiate="true">
           <conditions>
             <event_player_owned_attacked />
-            <check_value value="event.param.exists and not event.param.isunit" />
-            <check_value value="event.param.hullpercentage lt 85" />
-            <check_value value="not event.param2.exists or event.param2.owner != faction.player" />
-            <check_value value="player.age ge (AgentBridge_Init.$LastAttackAlert + 15s)" />
+            <check_value value="event.object.exists and event.object.isclass.[class.ship_s, class.ship_m, class.ship_l, class.ship_xl, class.station] and not event.object.isunit" />
+            <check_value value="event.object.hullpercentage lt 80" />
+            <check_value value="not event.param.exists or event.param.owner != faction.player" />
+            <check_value value="player.age ge (AgentBridge_Init.$LastAttackAlert + 30s)" />
           </conditions>
           <actions>
             <set_value name="AgentBridge_Init.$LastAttackAlert" exact="player.age" />
-            <set_value name="$VictimName" exact="event.param.knownname" />
-            <set_value name="$SectorName" exact="if event.param.sector.exists then event.param.sector.knownname else 'unknown space'" />
+            <set_value name="$VictimName" exact="event.object.knownname" />
+            <set_value name="$SectorName" exact="if event.object.sector.exists then event.object.sector.knownname else 'unknown space'" />
             <raise_lua_event name="'AgentBridge.Alert'"
                              param="'ship_attacked|warning|' + $VictimName + ' is taking hull damage in ' + $SectorName" />
           </actions>
         </cue>
 
-        <!-- Proactive alert: player-owned ship or station destroyed -->
+        <!-- Proactive alert: player-owned ship or station destroyed (ignores drones/missiles/deployables) -->
+        <!-- event_player_owned_destroyed: param = destroyed player asset, param2 = killer, param3 = kill method -->
         <cue name="AgentBridge_AlertDestroyed" instantiate="true">
           <conditions>
             <event_player_owned_destroyed />
-            <check_value value="event.param.exists and not event.param.isunit" />
-            <check_value value="player.age ge (AgentBridge_Init.$LastDestroyAlert + 5s)" />
+            <check_value value="event.param.exists and event.param.isclass.[class.ship_s, class.ship_m, class.ship_l, class.ship_xl, class.station] and not event.param.isunit" />
+            <check_value value="player.age ge (AgentBridge_Init.$LastDestroyAlert + 10s)" />
           </conditions>
           <actions>
             <set_value name="AgentBridge_Init.$LastDestroyAlert" exact="player.age" />
