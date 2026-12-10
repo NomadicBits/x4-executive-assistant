@@ -8,7 +8,7 @@
       <actions>
         <set_value name="$LastAttackAlert" exact="0s" />
         <set_value name="$LastDestroyAlert" exact="0s" />
-        <debug_text text="'[AgentBridge MD] Initialized cue registry and alert watchers.'" filter="general" />
+        <debug_text text="'[AgentBridge MD] Initialized cue registry, order/logistics executors, and alert watchers.'" filter="general" />
       </actions>
       <cues>
         <!-- Display HUD notifications triggered from Lua -->
@@ -37,6 +37,197 @@
               <raise_lua_event name="'AgentBridge.Alert'" param="'cue_trigger|info|Cue dispatched: ' + $Payload" />
               <raise_lua_event name="'AgentBridge.CueResult'" param="'dispatched:' + $Payload" />
             </do_elseif>
+          </actions>
+        </cue>
+
+        <!-- Pack 1: Ship AI Order Executor -->
+        <!-- event.param3 = [ship_component, order_name, target_component_or_null, ware_string_or_empty, set_default_bool] -->
+        <cue name="AgentBridge_ShipOrder" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'AgentBridge'" control="'ship_order'" />
+          </conditions>
+          <actions>
+            <set_value name="$Ship" exact="event.param3.{1}" />
+            <set_value name="$OrderName" exact="event.param3.{2}" />
+            <set_value name="$Target" exact="event.param3.{3}" />
+            <set_value name="$Ware" exact="event.param3.{4}" />
+            <set_value name="$IsDefault" exact="event.param3.{5}" />
+
+            <do_if value="$Ship.exists and $Ship.owner == faction.player">
+              <do_if value="$OrderName == 'dock' and $Target.exists">
+                <create_order id="'DockAndWait'" object="$Ship" immediate="true">
+                  <param name="destination" value="$Target" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:dock:' + $Ship.knownname" />
+              </do_if>
+              <do_elseif value="$OrderName == 'fly_to' and $Target.exists">
+                <create_order id="'MoveGeneric'" object="$Ship" immediate="true">
+                  <param name="destination" value="$Target" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:fly_to:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'attack' and $Target.exists">
+                <create_order id="'Attack'" object="$Ship" immediate="true">
+                  <param name="primarytarget" value="$Target" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:attack:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'patrol'">
+                <set_value name="$PatrolSpace" exact="if $Target.exists then $Target else $Ship.sector" />
+                <create_order id="'Patrol'" object="$Ship" default="$IsDefault" immediate="not $IsDefault">
+                  <param name="space" value="$PatrolSpace" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:patrol:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'protect_position'">
+                <set_value name="$GuardSpace" exact="if $Target.exists then $Target else $Ship.sector" />
+                <create_order id="'ProtectPosition'" object="$Ship" default="$IsDefault" immediate="not $IsDefault">
+                  <param name="destination" value="[$GuardSpace, $Ship.position]" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:protect_position:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'collect_drops'">
+                <set_value name="$CollectSpace" exact="if $Target.exists then $Target else $Ship.sector" />
+                <create_order id="'CollectDropsInRadius'" object="$Ship" immediate="true">
+                  <param name="destination" value="[$CollectSpace, $Ship.position]" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:collect_drops:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'flee'">
+                <create_order id="'Flee'" object="$Ship" immediate="true">
+                  <param name="method" value="5" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:flee:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'repair' and $Target.exists">
+                <create_order id="'Repair'" object="$Ship" immediate="true">
+                  <param name="destination" value="$Target" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:repair:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'resupply' and $Target.exists">
+                <create_order id="'Resupply'" object="$Ship" immediate="true">
+                  <param name="destination" value="$Target" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:resupply:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'automine'">
+                <set_value name="$MineSpace" exact="if $Target.exists then $Target else $Ship.sector" />
+                <create_order id="'MiningRoutine'" object="$Ship" default="true">
+                  <param name="warebasket" value="if $Ware != '' then [ware.{$Ware}] else []" />
+                  <param name="minbuy" value="0" />
+                  <param name="maxbuy" value="0" />
+                  <param name="minsell" value="0" />
+                  <param name="maxsell" value="2" />
+                  <param name="home" value="$MineSpace" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:automine:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$OrderName == 'autotrade'">
+                <set_value name="$TradeSpace" exact="if $Target.exists then $Target else $Ship.sector" />
+                <create_order id="'TradeRoutine'" object="$Ship" default="true">
+                  <param name="warebasket" value="if $Ware != '' then [ware.{$Ware}] else []" />
+                  <param name="minbuy" value="0" />
+                  <param name="maxbuy" value="2" />
+                  <param name="minsell" value="0" />
+                  <param name="maxsell" value="2" />
+                  <param name="home" value="$TradeSpace" />
+                </create_order>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:ok:autotrade:' + $Ship.knownname" />
+              </do_elseif>
+              <do_else>
+                <debug_text text="'[AgentBridge MD] Unsupported ship_order or missing target: ' + $OrderName" filter="general" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'order:err:unsupported_or_missing_target:' + $OrderName" />
+              </do_else>
+            </do_if>
+          </actions>
+        </cue>
+
+        <!-- Pack 1: Subordinate Assignment Executor (assign/reassign ships to stations or fleet commanders) -->
+        <!-- event.param3 = [ship_component, commander_component_or_null, role_string] -->
+        <cue name="AgentBridge_AssignSubordinate" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'AgentBridge'" control="'assign_subordinate'" />
+          </conditions>
+          <actions>
+            <set_value name="$Ship" exact="event.param3.{1}" />
+            <set_value name="$Commander" exact="event.param3.{2}" />
+            <set_value name="$Role" exact="event.param3.{3}" />
+
+            <do_if value="$Ship.exists and $Ship.owner == faction.player">
+              <do_if value="$Role == 'none' or $Role == 'unassign' or not $Commander.exists">
+                <remove_object_commander object="$Ship" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:unassigned:' + $Ship.knownname" />
+              </do_if>
+              <do_elseif value="$Role == 'trade'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.trade" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:trade:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'mining' or $Role == 'mine'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.mining" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:mining:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'defence' or $Role == 'defend'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.defence" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:defence:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'attack'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.attack" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:attack:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'intercept'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.intercept" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:intercept:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'bombard'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.bombard" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:bombard:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'supply'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.supply" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:supply:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'assist'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.assist" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:assist:' + $Ship.knownname" />
+              </do_elseif>
+              <do_elseif value="$Role == 'follow'">
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.follow" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:follow:' + $Ship.knownname" />
+              </do_elseif>
+              <do_else>
+                <set_object_commander object="$Ship" commander="$Commander" assignment="assignment.defence" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'assign:ok:defence:' + $Ship.knownname" />
+              </do_else>
+            </do_if>
+          </actions>
+        </cue>
+
+        <!-- Pack 2: Station Budget Transfer Executor (player <-> station operating account) -->
+        <!-- event.param3 = [station_component, signed_credits_integer] -->
+        <cue name="AgentBridge_StationBudget" instantiate="true">
+          <conditions>
+            <event_ui_triggered screen="'AgentBridge'" control="'station_budget'" />
+          </conditions>
+          <actions>
+            <set_value name="$Station" exact="event.param3.{1}" />
+            <set_value name="$DeltaCr" exact="event.param3.{2} * 1Cr" />
+
+            <do_if value="$Station.exists and $Station.owner == faction.player">
+              <do_if value="$DeltaCr gt 0Cr and player.money ge $DeltaCr">
+                <reward_player money="-$DeltaCr" />
+                <set_object_money object="$Station" money="$Station.money + $DeltaCr" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'budget:ok:deposited:' + $Station.knownname" />
+              </do_if>
+              <do_elseif value="$DeltaCr lt 0Cr and $Station.money ge -$DeltaCr">
+                <set_object_money object="$Station" money="$Station.money + $DeltaCr" />
+                <reward_player money="-$DeltaCr" />
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'budget:ok:withdrawn:' + $Station.knownname" />
+              </do_elseif>
+              <do_else>
+                <raise_lua_event name="'AgentBridge.CueResult'" param="'budget:err:insufficient_funds:' + $Station.knownname" />
+              </do_else>
+            </do_if>
           </actions>
         </cue>
 

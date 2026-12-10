@@ -295,6 +295,82 @@ class TestX4MCPServer(unittest.TestCase):
         for xf in xml_files:
             ElementTree.parse(xf)
 
+    def test_pack1_order_normalization_and_subordinate_assignment_guards(self) -> None:
+        # Order alias normalization (dock_at -> dock, target extracted from station_name)
+        o_res = json.loads(
+            srv.issue_ship_order("SHP-1", srv.ShipOrder.dock_at, {"station_name": "Hull Parts Alpha"})
+        )
+        self.assertTrue(o_res["ok"])
+        self.assertEqual(o_res["data"]["params"]["order"], "dock")
+        self.assertEqual(o_res["data"]["params"]["target"], "Hull Parts Alpha")
+
+        # Single subordinate assignment executes immediately
+        a1 = json.loads(
+            srv.assign_subordinate("MNR-1", srv.SubordinateAssignment.mining, commander_name="Hull Parts Alpha")
+        )
+        self.assertTrue(a1["ok"])
+        self.assertEqual(a1["data"]["echo_op"], "assign_subordinate")
+        self.assertEqual(a1["data"]["params"]["assignment"], "mining")
+
+        # Batch assignment of 6 ships requires confirm_token, then succeeds on replay
+        six = [f"MNR-{i}" for i in range(10, 16)]
+        chal = json.loads(
+            srv.assign_fleet_subordinates(six, srv.SubordinateAssignment.mining, commander_id="99999")
+        )
+        self.assertFalse(chal["ok"])
+        self.assertTrue(chal["requires_confirmation"])
+
+        ok_batch = json.loads(
+            srv.assign_fleet_subordinates(
+                six,
+                srv.SubordinateAssignment.mining,
+                commander_id="99999",
+                confirm_token=chal["confirm_token"],
+            )
+        )
+        self.assertTrue(ok_batch["ok"])
+        self.assertEqual(len(ok_batch["data"]["results"]), 6)
+
+    def test_pack2_stations_audit_economy_and_budget_guard(self) -> None:
+        h = json.loads(srv.get_fleet_hierarchy())
+        self.assertTrue(h["ok"])
+        self.assertEqual(h["data"]["echo_op"], "fleet_hierarchy")
+
+        st_list = json.loads(srv.get_player_stations(sector="Argon Prime"))
+        self.assertTrue(st_list["ok"])
+        self.assertEqual(st_list["data"]["echo_op"], "stations")
+
+        st_one = json.loads(srv.get_station_info(station_name="Hull Parts"))
+        self.assertTrue(st_one["ok"])
+        self.assertEqual(st_one["data"]["params"]["station_name"], "Hull Parts")
+
+        audit = json.loads(srv.audit_empire_logistics())
+        self.assertTrue(audit["ok"])
+        self.assertEqual(audit["data"]["echo_op"], "logistics_audit")
+
+        econ = json.loads(srv.query_economy("hullparts", scope="known_space"))
+        self.assertTrue(econ["ok"])
+        self.assertEqual(econ["data"]["params"]["scope"], "galaxy")
+
+        # Budget transfer <= 1M Cr executes immediately
+        b_small = json.loads(srv.transfer_station_budget(500_000, station_name="Hull Parts"))
+        self.assertTrue(b_small["ok"])
+        self.assertEqual(b_small["data"]["echo_op"], "station_budget")
+
+        # Budget transfer > 1M Cr requires confirm_token
+        b_big = json.loads(srv.transfer_station_budget(2_500_000, station_name="Hull Parts"))
+        self.assertFalse(b_big["ok"])
+        self.assertTrue(b_big["requires_confirmation"])
+
+        b_big_ok = json.loads(
+            srv.transfer_station_budget(
+                2_500_000,
+                station_name="Hull Parts",
+                confirm_token=b_big["confirm_token"],
+            )
+        )
+        self.assertTrue(b_big_ok["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

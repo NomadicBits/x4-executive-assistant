@@ -411,14 +411,57 @@ def get_fleet(
     role: Optional[str] = None,
     sector: Optional[str] = None,
     name_contains: Optional[str] = None,
+    idle_only: bool = False,
+    unassigned_only: bool = False,
+    commander_id: Optional[str] = None,
+    assignment: Optional[str] = None,
+    class_filter: Optional[str] = None,
+    limit: int = 100,
 ) -> str:
-    """List player-owned ships with stable ship_ids, class, role, current
-    order, location, hull %, and cargo summary. Always resolve ship_id here
-    before calling issue_ship_order or issue_fleet_order."""
+    """List player-owned ships with stable ship_ids, class, role_hint,
+    commander/assignment, current/default order, idle flag, location, hull %,
+    and cargo capacity. Always resolve ship_id here before calling
+    issue_ship_order, issue_fleet_order, or assign_subordinate."""
     return _forward(
         bridge.request(
             "fleet",
-            {"role": role, "sector": sector, "name_contains": name_contains},
+            {
+                "role": role,
+                "sector": sector,
+                "name_contains": name_contains,
+                "idle_only": idle_only,
+                "unassigned_only": unassigned_only,
+                "commander_id": commander_id,
+                "assignment": assignment or role,
+                "class_filter": class_filter,
+                "limit": limit,
+            },
+        )
+    )
+
+
+@mcp.tool()
+def get_fleet_hierarchy(limit: int = 40) -> str:
+    """Get structured empire fleet hierarchy: all ship commanders and player
+    stations with subordinate counts by role (trade, mining, defence, attack,
+    intercept, bombard, supply), plus a list of unassigned idle ships."""
+    return _forward(bridge.request("fleet_hierarchy", {"limit": limit}))
+
+
+@mcp.tool()
+def get_player_stations(
+    sector: Optional[str] = None,
+    name_contains: Optional[str] = None,
+    limit: int = 50,
+) -> str:
+    """List all player-owned stations with station_id, sector, operating
+    credits, manager, workforce, assigned trader/miner/defender counts, and
+    detected logistics bottlenecks (starved inputs, full outputs, missing
+    miners/traders, low budget)."""
+    return _forward(
+        bridge.request(
+            "stations",
+            {"sector": sector, "name_contains": name_contains, "limit": limit},
         )
     )
 
@@ -431,25 +474,51 @@ def get_sector_info(sector: Optional[str] = None) -> str:
 
 
 @mcp.tool()
-def get_station_info(station_id: str) -> str:
-    """Detail for one station: modules, production queue, storage levels,
-    trade offers, build state, and account balance (if player-owned)."""
-    return _forward(bridge.request("station_info", {"station_id": station_id}))
+def get_station_info(
+    station_id: Optional[str] = None,
+    station_name: Optional[str] = None,
+) -> str:
+    """Full logical overview for one station (lookup by station_id or fuzzy
+    station_name): wares & storage fill %, starved resources, full outputs,
+    workforce, manager, operating budget, assigned subordinates by role,
+    and actionable bottlenecks."""
+    if not station_id and not station_name:
+        return _err("Provide either station_id or station_name.")
+    return _forward(
+        bridge.request(
+            "station_info",
+            {"station_id": station_id, "station_name": station_name},
+        )
+    )
+
+
+@mcp.tool()
+def audit_empire_logistics(max_stations: int = 25) -> str:
+    """Executive one-call logistics audit across ALL player stations and ships:
+    identifies every bottlenecked station (starved inputs <15%, full outputs
+    >=90%, missing miners/traders, low budget) alongside available idle miners
+    and traders ready to be reassigned."""
+    return _forward(
+        bridge.request("logistics_audit", {"max_stations": max_stations}, timeout=10.0)
+    )
 
 
 @mcp.tool()
 def query_economy(
     ware: str,
-    scope: Literal["current_sector", "known_space"] = "current_sector",
+    scope: str = "current_sector",
     best: Literal["buy", "sell", "both"] = "both",
-    max_results: int = 8,
+    max_results: int = 12,
 ) -> str:
-    """Find buy/sell offers for a ware (e.g. 'energycells', 'hullparts'):
-    station, price, volume, and gate distance from the player."""
+    """Find live buy/sell trade offers for a ware (e.g. 'energycells',
+    'hullparts', 'claytronics'). scope may be 'current_sector', 'galaxy',
+    or a specific sector name."""
+    norm_scope = "galaxy" if scope == "known_space" else scope
     return _forward(
         bridge.request(
             "economy",
-            {"ware": ware, "scope": scope, "best": best, "max": max_results},
+            {"ware": ware, "scope": norm_scope, "best": best, "limit": max_results},
+            timeout=10.0,
         )
     )
 
@@ -512,19 +581,71 @@ def read_debug_log(
 
 
 class ShipOrder(str, Enum):
-    move_to = "move_to"            # params: sector, position? | object_id
-    dock_at = "dock_at"            # params: station_id
+    move_to = "move_to"            # params: target | sector | object_id
+    dock_at = "dock_at"            # params: target | station_id | station_name
     attack = "attack"              # params: target_id, target_relation?
-    protect = "protect"            # params: target_id, radius_km?
-    mine = "mine"                  # params: ware, sector
-    auto_trade = "auto_trade"      # params: sector?, range_gates?
+    protect = "protect"            # params: target | sector, set_default?
+    patrol = "patrol"              # params: target | sector, set_default?
+    mine = "mine"                  # params: ware?, sector?
+    auto_trade = "auto_trade"      # params: ware?, sector?
     trade_run = "trade_run"        # params: ware, amount, buy_station_id, sell_station_id, estimated_cost?
     collect_drops = "collect_drops"
     flee_to = "flee_to"            # params: sector | station_id
+    repair = "repair"              # params: target | station_id
+    resupply = "resupply"          # params: target | station_id
     stop = "stop"                  # clear all orders
     scrap = "scrap"                # destructive — always requires confirm_token
     sell = "sell"                  # destructive — always requires confirm_token
     abandon = "abandon"            # destructive — always requires confirm_token
+
+
+class SubordinateAssignment(str, Enum):
+    trade = "trade"
+    mining = "mining"
+    defence = "defence"
+    attack = "attack"
+    intercept = "intercept"
+    bombard = "bombard"
+    assist = "assist"
+    supply = "supply"
+    follow = "follow"
+    unassign = "unassign"
+
+
+_BRIDGE_ORDER_ALIAS = {
+    "move_to": "fly_to",
+    "dock_at": "dock",
+    "protect": "protect_position",
+    "mine": "automine",
+    "auto_trade": "autotrade",
+    "flee_to": "flee",
+}
+
+
+def _build_bridge_order_payload(
+    ship_id: str,
+    order: ShipOrder,
+    clean_params: dict[str, Any],
+    queue: bool,
+) -> dict[str, Any]:
+    target = (
+        clean_params.get("target")
+        or clean_params.get("station_id")
+        or clean_params.get("station_name")
+        or clean_params.get("target_id")
+        or clean_params.get("object_id")
+        or clean_params.get("sector")
+        or ""
+    )
+    return {
+        "ship_id": ship_id,
+        "order": _BRIDGE_ORDER_ALIAS.get(order.value, order.value),
+        "target": str(target) if target else "",
+        "ware": str(clean_params.get("ware", "") or ""),
+        "set_default": bool(clean_params.get("set_default", False)),
+        "params": clean_params,
+        "queue": queue,
+    }
 
 
 DESTRUCTIVE_ORDERS = {ShipOrder.scrap, ShipOrder.sell, ShipOrder.abandon}
@@ -608,12 +729,7 @@ def issue_ship_order(
 
     resp = bridge.request(
         "order",
-        {
-            "ship_id": ship_id,
-            "order": order.value,
-            "params": clean_params,
-            "queue": queue,
-        },
+        _build_bridge_order_payload(ship_id, order, clean_params, queue),
         retry_on_error=False,
     )
     if resp.get("ok"):
@@ -656,11 +772,102 @@ def issue_fleet_order(
     for sid in ship_ids:
         r = bridge.request(
             "order",
+            _build_bridge_order_payload(sid, order, clean_params, queue),
+            retry_on_error=False,
+        )
+        if r.get("ok"):
+            guard.record_ship_order(sid)
+        results.append({"ship_id": sid, **r})
+    all_ok = all(item.get("ok") for item in results)
+    return _json({"ok": all_ok, "data": {"results": results}})
+
+
+@mcp.tool()
+def assign_subordinate(
+    ship_id: str,
+    assignment: SubordinateAssignment,
+    commander_id: Optional[str] = None,
+    commander_name: Optional[str] = None,
+    confirm_token: Optional[str] = None,
+) -> str:
+    """Assign or reassign a player ship to a station or fleet commander with
+    a role (trade, mining, defence, attack, intercept, bombard, assist, supply,
+    follow), or pass assignment='unassign' to remove its current commander."""
+    if assignment != SubordinateAssignment.unassign and not commander_id and not commander_name:
+        return _err("Provide commander_id or commander_name unless assignment='unassign'.")
+
+    if guard.recent_distinct_ships([ship_id]) > MAX_UNCONFIRMED_SHIPS:
+        challenge = guard.check_or_issue(
+            action="assign_subordinate",
+            fingerprint={
+                "ship_id": ship_id,
+                "assignment": assignment.value,
+                "commander_id": commander_id,
+                "commander_name": commander_name,
+            },
+            reason=f"More than {MAX_UNCONFIRMED_SHIPS} distinct ships reassigned within {int(SHIP_WINDOW_SECONDS)}s.",
+            summary=f"Assign ship {ship_id} as '{assignment.value}' under {commander_name or commander_id or 'none'}.",
+            confirm_token=confirm_token,
+        )
+        if challenge is not None:
+            return _json(challenge)
+
+    resp = bridge.request(
+        "assign_subordinate",
+        {
+            "ship_id": ship_id,
+            "commander_id": commander_id or "",
+            "commander_name": commander_name or "",
+            "assignment": assignment.value,
+        },
+        retry_on_error=False,
+    )
+    if resp.get("ok"):
+        guard.record_ship_order(ship_id)
+    return _forward(resp)
+
+
+@mcp.tool()
+def assign_fleet_subordinates(
+    ship_ids: list[str],
+    assignment: SubordinateAssignment,
+    commander_id: Optional[str] = None,
+    commander_name: Optional[str] = None,
+    confirm_token: Optional[str] = None,
+) -> str:
+    """Batch-assign multiple ships to a station or fleet commander (e.g., move
+    3 idle miners to a Hull Parts complex). Requires confirm_token if >5 ships
+    are affected."""
+    if not ship_ids:
+        return _err("ship_ids must not be empty.")
+    if assignment != SubordinateAssignment.unassign and not commander_id and not commander_name:
+        return _err("Provide commander_id or commander_name unless assignment='unassign'.")
+
+    if len(ship_ids) > MAX_UNCONFIRMED_SHIPS or guard.recent_distinct_ships(ship_ids) > MAX_UNCONFIRMED_SHIPS:
+        challenge = guard.check_or_issue(
+            action="assign_fleet_subordinates",
+            fingerprint={
+                "ship_ids": ship_ids,
+                "assignment": assignment.value,
+                "commander_id": commander_id,
+                "commander_name": commander_name,
+            },
+            reason=f"Batch reassignment affects {len(ship_ids)} ships (limit without confirmation: {MAX_UNCONFIRMED_SHIPS}).",
+            summary=f"Assign {len(ship_ids)} ships as '{assignment.value}' under {commander_name or commander_id or 'none'}.",
+            confirm_token=confirm_token,
+        )
+        if challenge is not None:
+            return _json(challenge)
+
+    results = []
+    for sid in ship_ids:
+        r = bridge.request(
+            "assign_subordinate",
             {
                 "ship_id": sid,
-                "order": order.value,
-                "params": clean_params,
-                "queue": queue,
+                "commander_id": commander_id or "",
+                "commander_name": commander_name or "",
+                "assignment": assignment.value,
             },
             retry_on_error=False,
         )
@@ -669,6 +876,51 @@ def issue_fleet_order(
         results.append({"ship_id": sid, **r})
     all_ok = all(item.get("ok") for item in results)
     return _json({"ok": all_ok, "data": {"results": results}})
+
+
+@mcp.tool()
+def transfer_station_budget(
+    amount: int,
+    station_id: Optional[str] = None,
+    station_name: Optional[str] = None,
+    confirm_token: Optional[str] = None,
+) -> str:
+    """Transfer credits between the player account and a player station's
+    operating account. Positive amount deposits into the station; negative
+    amount withdraws back to the player. Transfers exceeding 1,000,000 Cr
+    require confirm_token."""
+    if not station_id and not station_name:
+        return _err("Provide either station_id or station_name.")
+    if amount == 0:
+        return _err("amount must be a non-zero integer.")
+
+    if abs(amount) > MAX_UNCONFIRMED_CREDITS:
+        direction = "deposit into" if amount > 0 else "withdraw from"
+        challenge = guard.check_or_issue(
+            action="transfer_station_budget",
+            fingerprint={
+                "amount": amount,
+                "station_id": station_id,
+                "station_name": station_name,
+            },
+            reason=f"Credit transfer ({abs(amount):,} Cr) exceeds {MAX_UNCONFIRMED_CREDITS:,} Cr threshold.",
+            summary=f"{direction.capitalize()} {station_name or station_id}: {abs(amount):,} credits.",
+            confirm_token=confirm_token,
+        )
+        if challenge is not None:
+            return _json(challenge)
+
+    return _forward(
+        bridge.request(
+            "station_budget",
+            {
+                "station_id": station_id or "",
+                "station_name": station_name or "",
+                "amount": int(amount),
+            },
+            retry_on_error=False,
+        )
+    )
 
 
 @mcp.tool()
