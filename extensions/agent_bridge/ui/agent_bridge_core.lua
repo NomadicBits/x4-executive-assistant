@@ -488,8 +488,16 @@ end
 
 function handlers.sector_info(params)
     params = type(params) == "table" and params or {}
-    local ship_uid = get_player_ship_id()
-    local sec_uid, sec_name = get_sector_of(ship_uid)
+    local sec_uid, sec_name = nil, nil
+    if type(params.sector) == "string" and params.sector ~= "" then
+        sec_uid, sec_name = find_sector_by_name(params.sector)
+        if not sec_uid then
+            return false, "Sector not found: " .. tostring(params.sector)
+        end
+    else
+        local ship_uid = get_player_ship_id()
+        sec_uid, sec_name = get_sector_of(ship_uid)
+    end
     local owner, sunlight = get_comp(sec_uid, "owner", "sunlight")
 
     -- Enumerate stations and gates inside this sector via GetContainedObjectsByOwner / GetChildren

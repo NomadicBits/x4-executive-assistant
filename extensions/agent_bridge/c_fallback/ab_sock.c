@@ -14,11 +14,13 @@
  */
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -95,6 +97,42 @@ static void close_all_tracked(void) {
     }
 }
 
+/* Layer 1: automatically reap sockets when X4 tears down a Lua state and dlclose()s this .so */
+__attribute__((destructor))
+static void ab_sock_on_unload(void) {
+    close_all_tracked();
+}
+
+/* Layer 3: if a prior unloaded Lua state left a listening socket on 127.0.0.1:port in this
+ * process, find it via /proc/self/fd + getsockname() and close it so re-bind always succeeds. */
+static void reclaim_process_listener(int port, int skip_fd) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (!dir) return;
+    int dfd = dirfd(dir);
+    uint16_t target_port = htons((uint16_t)port);
+    uint32_t target_addr = htonl(INADDR_LOOPBACK);
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        int fd = atoi(ent->d_name);
+        if (fd <= 2 || fd == dfd || fd == skip_fd) continue;
+
+        struct sockaddr_in sa;
+        socklen_t salen = sizeof(sa);
+        if (getsockname(fd, (struct sockaddr *)&sa, &salen) != 0) continue;
+        if (sa.sin_family != AF_INET) continue;
+        if (sa.sin_port != target_port || sa.sin_addr.s_addr != target_addr) continue;
+
+        int listening = 0;
+        socklen_t optlen = sizeof(listening);
+        if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optlen) == 0 && listening) {
+            close(fd);
+        }
+    }
+    closedir(dir);
+}
+
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -136,6 +174,12 @@ static int l_start(lua_State *L) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 only */
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        if (errno == EADDRINUSE) {
+            reclaim_process_listener(port, fd);
+            if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                goto bind_ok;
+            }
+        }
         int e = errno;
         close(fd);
         lua_pushnil(L);
@@ -143,6 +187,7 @@ static int l_start(lua_State *L) {
         return 2;
     }
 
+bind_ok:
     if (listen(fd, 8) < 0) {
         int e = errno;
         close(fd);
