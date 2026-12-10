@@ -20,7 +20,6 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -115,7 +114,10 @@ static void reclaim_process_listener(int port, int skip_fd) {
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-        int fd = atoi(ent->d_name);
+        int fd = 0;
+        for (const char *p = ent->d_name; *p >= '0' && *p <= '9'; p++) {
+            fd = fd * 10 + (*p - '0');
+        }
         if (fd <= 2 || fd == dfd || fd == skip_fd) continue;
 
         struct sockaddr_in sa;
